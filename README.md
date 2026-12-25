@@ -55,7 +55,7 @@ With My Colors off you get Canon's normal picture. The icons are drawn for this 
 - **Do not format the card in the camera.** That removes the film simulations. Use the camera's erase function to delete photos.
 - **Using the camera without the film simulations:** use another card. With the lock slid up, this card also starts the normal camera, but only the 64 MB of `START` are available for photos.
 
-The software has so far been tested on one camera, with firmware 1.00A. You use it at your own risk, without warranty.
+The previous version was tested on one camera, with firmware 1.00A. This beta has not been tried on a real camera yet. You use it at your own risk, without warranty.
 
 ## Build it yourself
 

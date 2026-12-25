@@ -37,6 +37,6 @@ Deine Fotos liegen auf dem Laufwerk `FOTOS`. Das kleine Laufwerk `START` in Ruhe
 - **Karte nicht in der Kamera formatieren.** Dann sind die Filmsimulationen weg. Zum Löschen von Fotos die Löschfunktion der Kamera nehmen.
 - **Kamera ohne Filmsimulationen benutzen:** eine andere Karte nehmen. Mit dem Schieber nach oben startet auch diese Karte die normale Kamera, dann ist aber nur in den 64 MB von `START` Platz für Fotos.
 
-Getestet ist die Software bisher auf einer Kamera mit Firmware 1.00A. Du nutzt es auf eigene Gefahr und ohne Garantie.
+Die Vorversion wurde auf einer Kamera mit Firmware 1.00A getestet. Diese Beta lief noch nicht auf einer echten Kamera. Du nutzt es auf eigene Gefahr und ohne Garantie.
 
 Filmliste, Selberbauen, Quellen und Lizenzen stehen in der [englischen README](README.md).
