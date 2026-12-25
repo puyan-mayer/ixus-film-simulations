@@ -1,0 +1,5 @@
+*.sh text eol=lf
+*.patch -text
+*.BIN binary
+*.flt binary
+*.FLM binary

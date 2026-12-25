@@ -1,0 +1,2531 @@
+diff --git a/CHDK/LANG/english.lng b/CHDK/LANG/english.lng
+index 340ad60..e13c3af 100644
+--- a/CHDK/LANG/english.lng
++++ b/CHDK/LANG/english.lng
+@@ -825,3 +825,15 @@
+ 685 "Write EV histogram log"
+ 686 "ETTR over exp. %"
+ 687 "Save for each image"
++// /* FILM_MODULE */
++688 "Film simulation"
++689 "Enable"
++690 "Film stock"
++691 "Grain"
++692 "Vignetting"
++693 "Processing time"
++694 "Light"
++695 "Medium"
++696 "Strong"
++697 "(none)"
++698 "error"
+diff --git a/CHDK/LANG/french.lng b/CHDK/LANG/french.lng
+index 99019ec..058789f 100644
+--- a/CHDK/LANG/french.lng
++++ b/CHDK/LANG/french.lng
+@@ -534,3 +534,15 @@
+ 451 "Reset fichiers"
+ 452 "Redémarre le photoscope..."
+ 453 "Forcer le flash manuellement"
++// /* FILM_MODULE */
++688 "Simulation pellicule"
++689 "Activer"
++690 "Pellicule"
++691 "Grain"
++692 "Vignettage"
++693 "Temps de calcul"
++694 "Léger"
++695 "Moyen"
++696 "Fort"
++697 "(aucune)"
++698 "erreur"
+diff --git a/core/conf.c b/core/conf.c
+index fdc3457..92cdbdd 100644
+--- a/core/conf.c
++++ b/core/conf.c
+@@ -547,6 +547,12 @@ static ConfInfo conf_info[] = {
+     CONF_INFO(268, conf.raw_ev_histo_ettr_pct,                  CONF_DEF_VALUE, i:1),  // .1% (Decimal * 10)
+     CONF_INFO(269, conf.raw_ev_histo_save_for_image,            CONF_DEF_VALUE, i:0),
+ 
++    /* FILM_MODULE */
++    CONF_INFO(900, conf.film_enable,                            CONF_DEF_VALUE, i:0),
++    CONF_INFO(901, conf.film_index,                             CONF_DEF_VALUE, i:0),
++    CONF_INFO(902, conf.film_grain,                             CONF_DEF_VALUE, i:2),
++    CONF_INFO(903, conf.film_vignette,                          CONF_DEF_VALUE, i:0),
++
+     CONF_INFO(999, conf.script_allow_lua_native_calls,          CONF_DEF_VALUE, i:0),
+ 
+     {0}
+@@ -648,7 +654,7 @@ static ConfInfo gps_conf_info[] = {
+ #define CONF_USER   3000
+ #define CONF_GPS    4000
+ 
+-#define CONF_FILE           "A/CHDK/CCHDK4.CFG"
++#define CONF_FILE           "A/CHDK/CCHDKF.CFG"
+ #define OSD_CONF_FILE       "A/CHDK/OSD__4.CFG"
+ #define USER_MENU_CONF_FILE "A/CHDK/UMENU4.CFG"
+ #define GPS_CONF_FILE       "A/CHDK/GPS__4.CFG"
+@@ -947,30 +953,18 @@ void config_restore(ConfInfo *ci, const char *filename, void (*info_func)(unsign
+ 
+ void conf_restore()
+ {
+-    int i;
+-    int old_config_loaded = 0;
+-
+     // init some defaults values
+     init_user_menu(USER_MENU_ITEMS);
+ 
+     // Load all defaults first, in case we end up loading old file
+     conf_load_defaults();
+ 
+-    // Check if CORE config file exists, if not try loading old (1.2) file
+-    if (stat(confinfo_handlers[0].filename,0) != 0)
+-        old_config_loaded = libconfmigrate->load_old_config(confinfo_handlers);
+-
+-    // Load all new files (that exist)
+-    for (i=0; confinfo_handlers[i].ci != 0; i++)
+-    {
+-        config_restore(confinfo_handlers[i].ci, confinfo_handlers[i].filename, confinfo_handlers[i].info_func);
+-        if (old_config_loaded == 0)
+-            config_update_last_saved(confinfo_handlers[i].ci);
+-    }
+-
+     // clear any "clear on restart" values
+     clear_values();
+ 
++    extern void filmcam_conf(void);
++    filmcam_conf();
++
+ // Enable Lua native calls if builder wants them forced on
+ #if defined(OPT_FORCE_LUA_CALL_NATIVE)
+     conf.script_allow_lua_native_calls = 1;
+diff --git a/core/filmcam.c b/core/filmcam.c
+new file mode 100644
+index 0000000..d66e6ee
+--- /dev/null
++++ b/core/filmcam.c
+@@ -0,0 +1,288 @@
++// FilmCam: Canon's own "My Colors" setting selects the film look.
++// Included by gui_osd.c. Nothing here is saved to the card: Canon remembers its own setting.
++
++#define FILMCAM_SETTLE_MS   1500    // wait this long after a shot before giving Canon its setting back
++#define FILMCAM_TEXT_LEN    24
++
++// Canon My Colors value -> file name of the profile in A/CHDK/FILMS, 0 = leave Canon alone
++static const char * const filmcam_map[] = {
++    0,          //  0 Off                   Canon standard
++    "KEKTR100", //  1 Vivid                 Kodak Ektar 100
++    "KPORT160", //  2 Neutral               Kodak Portra 160
++    "BWFILM",   //  3 B/W                   black-and-white film, Canon then removes the colour
++    "KKODA64",  //  4 Sepia                 Kodachrome 64
++    "FVELV100", //  5 Positive Film         Fuji Velvia 100
++    "KPORT400", //  6 Lighter Skin Tone     Kodak Portra 400
++    "KGOLD200", //  7 Darker Skin Tone      Kodak Gold 200
++    "KULTR400", //  8 Vivid Red             Kodak UltraMax 400
++    "FSUPR400", //  9 Vivid Green           Fuji Superia 400
++    "FPRO400H", // 10 Vivid Blue            Fuji Pro 400H
++    "KVIS250D", // 11 Custom Color          Kodak Vision3 250D on cinema print film
++};
++#define FILMCAM_COLORS      ((int)(sizeof(filmcam_map) / sizeof(filmcam_map[0])))
++#define FILMCAM_BW          3       // stays on during the shot: neutral grey under any light
++
++static volatile int filmcam_held = 0;       // Canon setting we replaced with Off for the current shot, 0 = none
++static volatile int filmcam_tick = 0;       // time of the last capture activity
++static volatile int filmcam_log_pending = 0;
++static int filmcam_log_color = 0;
++
++static int filmcam_film(int color)
++{
++    static signed char cache[FILMCAM_COLORS];       // index + 2, 0 = not looked up yet
++    if (color < 0 || color >= FILMCAM_COLORS || !filmcam_map[color]) return -1;
++    if (!cache[color]) cache[color] = libfilm->film_find(filmcam_map[color]) + 2;
++    return cache[color] - 2;
++}
++
++// Setting as the user sees it, also while a shot is being taken
++static int filmcam_color(void)
++{
++    int c = shooting_get_prop(PROPCASE_MY_COLORS);
++    return (c == 0 && filmcam_held) ? filmcam_held : c;
++}
++
++// Two entries of Canon's FUNC menu that a RAW camera does not need, compression and metering, select grain and bloom.
++// Canon keeps the selected entry (0..2) in a table of its own, saves it at power-off, and copies it to the property the
++// camera works with. Only that copy is set back here : always the best JPEG, always evaluative metering.
++#define CANON_ENTRY_QUALITY     (*(volatile unsigned char*)0xBA015)     // 0xB9F60 + 0xB4 + 1
++#define CANON_ENTRY_METERING    (*(volatile unsigned char*)0xBA055)     // 0xB9F60 + 0xF4 + 1
++
++static int filmcam_grain(void)      // 0 off, 2 normal, 3 strong
++{
++    int e = CANON_ENTRY_QUALITY;
++    return e == 0 ? 0 : e == 2 ? 3 : 2;
++}
++
++static int filmcam_bloom(void)   // 0 off, 1 normal, 2 strong
++{
++    int e = CANON_ENTRY_METERING;
++    return e <= 2 ? e : 0;
++}
++
++static void filmcam_settings(void)
++{
++    if (shooting_get_prop(PROPCASE_QUALITY) != 0) shooting_set_prop(PROPCASE_QUALITY, 0);               // superfine
++    if (shooting_get_prop(PROPCASE_METERING_MODE) != 0) shooting_set_prop(PROPCASE_METERING_MODE, 0);   // evaluative
++}
++
++#include "filmcam_menu.h"
++
++// Fixed settings, called instead of reading a configuration file
++void filmcam_conf(void)
++{
++    conf.save_raw = 1;                  // every photo, as DNG next to the JPEG, same number
++    conf.dng_raw = 1;
++    conf.raw_dng_ext = 1;
++    conf.raw_in_dir = 1;
++    conf.raw_prefix = 0;                // IMG_
++    conf.film_enable = 0;               // decided for each shot
++    conf.film_grain = 2;
++    conf.film_vignette = 0;
++    conf.film_bloom = 1;
++    conf.splash_show = 0;
++    conf.start_sound = 0;
++    conf.script_startup = 0;
++    conf.remote_enable = 0;
++    conf.user_menu_enable = 0;
++}
++
++// Called from the capture task right before Canon copies the settings used for this shot
++void filmcam_shot_begin(void)
++{
++    int color = filmcam_color();
++    int film = filmcam_film(color);
++
++    conf.film_grain = filmcam_grain();
++    conf.film_bloom = filmcam_bloom();
++    filmcam_tick = get_tick_count();
++    filmcam_log_color = color;
++    if (film >= 0)
++    {
++        conf.film_index = film;
++        conf.film_enable = 1;
++        filmcam_held = 0;
++        if (color != FILMCAM_BW)
++        {
++            filmcam_held = color;
++            shooting_set_prop(PROPCASE_MY_COLORS, 0);   // or Canon's effect would go on top of the film
++        }
++    }
++    else
++    {
++        conf.film_enable = 0;
++        filmcam_held = 0;
++    }
++}
++
++// ---- progress display while a photo is being saved and developed
++#define FILMCAM_BAR_MS      150     // redraw interval
++
++static volatile int filmcam_busy = 0;           // between raw_begin and raw_done
++static volatile int filmcam_drawing = 0;
++static volatile int filmcam_written = 0;        // 0..256
++static volatile int filmcam_developed = 0;      // 0..256
++static int filmcam_t0 = 0, filmcam_bar_tick = 0, filmcam_total_ms = 0, filmcam_write_ms = 0;
++
++// Canon blanks the screen during a capture. Same low level calls and state words as its own code (firmware 1.00a)
++#define CANON_DISPLAY_ON    (*(volatile int*)0x20F4)            // DispCon.c
++#define CANON_MUTED         ((*(volatile int*)0x2130 >> 4) & 1)
++#define CANON_BACKLIGHT_ON  (*(volatile int*)0x2144)            // LcdCon.c
++#define canon_mute_off      ((void(*)(void))0xFF83E06C)
++#define canon_backlight_on  ((int(*)(void))0xFF83ED40)
++static int filmcam_scr_display = 0, filmcam_scr_muted = 0, filmcam_scr_light = 0;   // as Canon left them
++
++// Not undone afterwards: Canon may have switched it on itself meanwhile, and its own calls do nothing if it is on already
++static void filmcam_screen_on(void)
++{
++    filmcam_scr_display = CANON_DISPLAY_ON;
++    filmcam_scr_muted = CANON_MUTED;
++    filmcam_scr_light = CANON_BACKLIGHT_ON;
++    if (filmcam_scr_display != 1) return;
++    if (filmcam_scr_muted) canon_mute_off();
++    if (filmcam_scr_light != 1) canon_backlight_on();
++}
++
++static void filmcam_fill(int x1, int y1, int x2, int y2, int white)
++{
++    if (x2 >= x1)
++        draw_rectangle(x1, y1, x2, y2, white ? MAKE_COLOR(COLOR_WHITE, COLOR_WHITE) : MAKE_COLOR(COLOR_BLACK, COLOR_BLACK),
++                       RECT_BORDER0|DRAW_FILLED);
++}
++
++// A film strip: the perforation runs along, the bar between fills up
++static void filmcam_bar_draw(int first)
++{
++    const int x1 = camera_screen.width / 6, x2 = camera_screen.width - x1 - 1;
++    const int y1 = (camera_screen.height - 55) / 2;      // the strip is 55 high
++    const int in = x2 - x1 - 16;
++    const int phase = (get_tick_count() - filmcam_t0) / 50 % 12;
++    int done = conf.film_enable ? (filmcam_written + 2 * filmcam_developed) / 3 : filmcam_written;
++    static int bar_x, bar_pct;          // what is on the screen already
++    int x, y, pct, end;
++    char txt[48];
++
++    if (done > 256) done = 256;
++    if (first)
++    {
++        filmcam_fill(x1, y1, x2, y1 + 54, 0);
++        bar_x = x1 + 8;
++        bar_pct = -1;
++    }
++    // Drawing takes time away from the film: only what has changed
++    pct = done * 100 / 256;
++    if (pct < 100) pct -= pct % 5;
++    if (pct != bar_pct)
++    {
++        bar_pct = pct;
++        sprintf(txt, " %s %d%% ", conf.film_enable ? libfilm->film_name(conf.film_index) : "RAW + JPEG", pct);
++        draw_string_justified(x1, y1 + 4, txt, MAKE_COLOR(COLOR_BLACK, COLOR_WHITE), 0, x2 - x1, TEXT_CENTER);
++    }
++    for (y = y1 + 25; y <= y1 + 45; y += 20)
++    {
++        filmcam_fill(x1, y, x2, y + 4, 0);
++        for (x = x1 + phase; x + 5 <= x2; x += 12)
++            filmcam_fill(x, y, x + 5, y + 4, 1);
++    }
++    end = x1 + 8 + in * done / 256;
++    if (end > bar_x)
++    {
++        filmcam_fill(bar_x, y1 + 33, end, y1 + 42, 1);
++        bar_x = end;
++    }
++}
++
++// Called from spytask and from the task that applies the film. what: 1 = RAW written, 2 = film applied
++void filmcam_progress(int what, int done)
++{
++    if (!filmcam_busy) return;
++    if (what == 1)
++    {
++        filmcam_written = done;
++        filmcam_write_ms = get_tick_count() - filmcam_t0;
++    }
++    if (what == 2) filmcam_developed = done;
++    if (filmcam_drawing || get_tick_count() - filmcam_bar_tick < FILMCAM_BAR_MS) return;
++    filmcam_drawing = 1;
++    filmcam_bar_tick = get_tick_count();
++    debug_led((filmcam_bar_tick / 250) & 1);    // blinks too, in case the screen stays dark
++    static int n;
++    filmcam_bar_draw(++n % 7 == 0);             // everything about once a second, in case Canon drew over it
++    filmcam_drawing = 0;
++}
++
++// Called from spytask when the RAW data of a shot is ready
++void filmcam_raw_begin(void)
++{
++    disable_shutdown();                 // no automatic power-off until filmcam_raw_done
++    filmcam_written = filmcam_developed = filmcam_write_ms = 0;
++    filmcam_t0 = filmcam_bar_tick = get_tick_count();
++    filmcam_bar_draw(1);                // before the screen comes on
++    filmcam_screen_on();
++    filmcam_busy = 1;
++}
++
++// Called from spytask when the RAW has been saved and the film applied
++void filmcam_raw_done(void)
++{
++    filmcam_busy = 0;
++    filmcam_total_ms = get_tick_count() - filmcam_t0;
++    debug_led(0);
++    filmcam_tick = get_tick_count();
++    filmcam_log_pending = 1;
++    enable_shutdown();
++    gui_set_need_restore();             // removes the bar
++}
++
++// Called regularly from spytask
++void filmcam_idle(void)
++{
++    filmcam_menu(camera_info.state.mode_rec);
++    if (camera_info.state.mode_rec && !shooting_in_progress()) filmcam_settings();
++    if (!filmcam_held && !filmcam_log_pending) return;
++    if (shooting_in_progress() || get_tick_count() - filmcam_tick < FILMCAM_SETTLE_MS) return;
++
++    if (filmcam_held)
++    {
++        if (shooting_get_prop(PROPCASE_MY_COLORS) == 0)     // unless the user already chose another one
++            shooting_set_prop(PROPCASE_MY_COLORS, filmcam_held);
++        filmcam_held = 0;
++    }
++    if (filmcam_log_pending)
++    {
++        filmcam_log_pending = 0;
++        FILE *f = fopen("A/CHDK/LOGS/FILM.LOG", "a");
++        if (f)
++        {
++            char line[200];
++            sprintf(line, "IMG_%04d color=%d film=%s ms=%d total=%d write=%d slow=%d screen=%d%d%d mem=%d grain=%d bloom=%d\n", (int)get_target_file_num(), filmcam_log_color,
++                    conf.film_enable ? filmcam_map[filmcam_log_color] : "-", conf.film_enable ? libfilm->film_last_ms() : 0,
++                    filmcam_total_ms, filmcam_write_ms, conf.film_enable ? libfilm->film_was_slow() : 0,
++                    filmcam_scr_display, filmcam_scr_muted, filmcam_scr_light, core_get_free_memory(),
++                    conf.film_grain, conf.film_bloom);
++            fwrite(line, 1, strlen(line), f);
++            fclose(f);
++        }
++    }
++}
++
++// Only thing drawn on the screen: name of the selected film
++void filmcam_draw(void)
++{
++    static int shown = -1;
++    int film = -1;
++
++    if (camera_info.state.mode_rec && !camera_info.state.mode_video
++        && canon_menu_active == (int)&canon_menu_active-4)
++        film = filmcam_film(filmcam_color());
++
++    if (film != shown)
++    {
++        shown = film;
++        gui_set_need_restore();         // clears the old name, the new one follows on the next redraw
++        return;
++    }
++    if (film >= 0)
++        draw_string_justified(0, FONT_HEIGHT, libfilm->film_name(film), MAKE_COLOR(COLOR_BLACK, COLOR_WHITE),
++                              0, camera_screen.width, TEXT_CENTER);
++}
+diff --git a/core/filmcam_icons.h b/core/filmcam_icons.h
+new file mode 100644
+index 0000000..acd65fe
+--- /dev/null
++++ b/core/filmcam_icons.h
+@@ -0,0 +1,65 @@
++// Made by icons_a.py: 8-bit film roll with a short name, 1 bit per pixel, 44x23, 52x26 and 68x34 as Canon's own My Colors icons
++static const struct { unsigned short id; unsigned char w, h; const char *bits; } filmcam_icons[] = {
++    { 0x2d6, 44, 23, "\x00\xff\xc0\x00\x00\x00\x00\xff\xc0\x00\x00\x00\x3f\xff\xff\xc0\x00\x00\x3f\xff\xff\xc0\x00\x00\x3f\xff\xff\xc0\x00\x00\x00\x00\x00\x00\x00\x00\x3f\xff\xff\xff\xff\xf0\x3f\xff\xff\xfc\xf3\xf0\x30\x00\x00\xfc\xf3\xf0\x30\x00\x00\xff\xff\xf0\x3f\x33\x3f\xff\xff\xf0\x30\x33\x0c\xff\xff\xf0\x3c\x3c\x0c\xff\xff\xf0\x30\x33\x0c\xff\xff\xf0\x3f\x33\x0c\xff\xff\xf0\x30\x00\x00\xfc\xf3\xf0\x30\x00\x00\xfc\xf3\xf0\x3f\xff\xff\xff\xff\xf0\x3f\xff\xff\xc0\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xf0\x00\x00\xff\xff\xff\xf0\x00\x00\xff\xff\xff\xf0\x00\x00" },
++    { 0x2d7, 52, 26, "\x00\x0f\xfc\x00\x00\x00\x00\x00\x0f\xfc\x00\x00\x00\x00\x3f\xff\xff\xff\xc0\x00\x00\x3f\xff\xff\xff\xc0\x00\x00\x3f\xff\xff\xff\xc0\x00\x00\x00\x00\x00\x00\x00\x00\x00\x3f\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xfc\xf3\xf0\x3f\xff\xff\xff\xfc\xf3\xf0\x30\x00\x00\x00\xff\xff\xf0\x30\x00\x00\x00\xff\xff\xf0\x33\xf3\x33\xf0\xff\xff\xf0\x33\x03\x30\xc0\xff\xff\xf0\x33\xc3\xc0\xc0\xff\xff\xf0\x33\x03\x30\xc0\xff\xff\xf0\x33\xf3\x30\xc0\xff\xff\xf0\x30\x00\x00\x00\xff\xff\xf0\x30\x00\x00\x00\xff\xff\xf0\x3f\xff\xff\xff\xfc\xf3\xf0\x3f\xff\xff\xff\xfc\xf3\xf0\x3f\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xc0\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xff\xf0\x00\x00\xff\xff\xff\xff\xf0\x00\x00\xff\xff\xff\xff\xf0\x00\x00" },
++    { 0x2d8, 68, 34, "\x00\x00\x3f\xf0\x00\x00\x00\x00\x00\x00\x00\x3f\xf0\x00\x00\x00\x00\x00\x3f\xff\xff\xff\xff\xfc\x00\x00\x00\x3f\xff\xff\xff\xff\xfc\x00\x00\x00\x3f\xff\xff\xff\xff\xfc\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xcf\x3c\xf0\x3f\xff\xff\xff\xff\xff\xcf\x3c\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x30\x00\x00\x00\x00\x0f\xff\xff\xf0\x30\x00\x00\x00\x00\x0f\xff\xff\xf0\x30\x0f\xcc\xcf\xc0\x0f\xff\xff\xf0\x30\x0c\x0c\xc3\x00\x0f\xff\xff\xf0\x30\x0f\x0f\x03\x00\x0f\xff\xff\xf0\x30\x0c\x0c\xc3\x00\x0f\xff\xff\xf0\x30\x0f\xcc\xc3\x00\x0f\xff\xff\xf0\x30\x00\x00\x00\x00\x0f\xff\xff\xf0\x30\x00\x00\x00\x00\x0f\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xcf\x3c\xf0\x3f\xff\xff\xff\xff\xff\xcf\x3c\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xfc\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xff\xff\xff\x00\x00\x00\xff\xff\xff\xff\xff\xff\x00\x00\x00\xff\xff\xff\xff\xff\xff\x00\x00\x00" },
++    { 0x2c3, 44, 23, "\x00\xff\xc0\x00\x00\x00\x00\xff\xc0\x00\x00\x00\x3f\xff\xff\xc0\x00\x00\x3f\xff\xff\xc0\x00\x00\x3f\xff\xff\xc0\x00\x00\x00\x00\x00\x00\x00\x00\x3f\xff\xff\xff\xff\xf0\x3f\xff\xff\xfc\xf3\xf0\x30\x00\x00\xfc\xf3\xf0\x30\x00\x00\xff\xff\xf0\x3c\x0f\x3f\xff\xff\xf0\x3c\x30\x33\xff\xff\xf0\x3c\x3f\x33\xff\xff\xf0\x3c\x33\x33\xff\xff\xf0\x3f\x3f\x3f\xff\xff\xf0\x30\x00\x00\xfc\xf3\xf0\x30\x00\x00\xfc\xf3\xf0\x3f\xff\xff\xff\xff\xf0\x3f\xff\xff\xc0\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xf0\x00\x00\xff\xff\xff\xf0\x00\x00\xff\xff\xff\xf0\x00\x00" },
++    { 0x2c4, 52, 26, "\x00\x0f\xfc\x00\x00\x00\x00\x00\x0f\xfc\x00\x00\x00\x00\x3f\xff\xff\xff\xc0\x00\x00\x3f\xff\xff\xff\xc0\x00\x00\x3f\xff\xff\xff\xc0\x00\x00\x00\x00\x00\x00\x00\x00\x00\x3f\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xfc\xf3\xf0\x3f\xff\xff\xff\xfc\xf3\xf0\x30\x00\x00\x00\xff\xff\xf0\x30\x00\x00\x00\xff\xff\xf0\x30\xc0\xf3\xf0\xff\xff\xf0\x33\xc3\x03\x30\xff\xff\xf0\x30\xc3\xf3\x30\xff\xff\xf0\x30\xc3\x33\x30\xff\xff\xf0\x33\xf3\xf3\xf0\xff\xff\xf0\x30\x00\x00\x00\xff\xff\xf0\x30\x00\x00\x00\xff\xff\xf0\x3f\xff\xff\xff\xfc\xf3\xf0\x3f\xff\xff\xff\xfc\xf3\xf0\x3f\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xc0\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xff\xf0\x00\x00\xff\xff\xff\xff\xf0\x00\x00\xff\xff\xff\xff\xf0\x00\x00" },
++    { 0x2c5, 68, 34, "\x00\x00\x3f\xf0\x00\x00\x00\x00\x00\x00\x00\x3f\xf0\x00\x00\x00\x00\x00\x3f\xff\xff\xff\xff\xfc\x00\x00\x00\x3f\xff\xff\xff\xff\xfc\x00\x00\x00\x3f\xff\xff\xff\xff\xfc\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xcf\x3c\xf0\x3f\xff\xff\xff\xff\xff\xcf\x3c\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x30\x00\x00\x00\x00\x0f\xff\xff\xf0\x30\x00\x00\x00\x00\x0f\xff\xff\xf0\x30\x03\x03\xcf\xc0\x0f\xff\xff\xf0\x30\x0f\x0c\x0c\xc0\x0f\xff\xff\xf0\x30\x03\x0f\xcc\xc0\x0f\xff\xff\xf0\x30\x03\x0c\xcc\xc0\x0f\xff\xff\xf0\x30\x0f\xcf\xcf\xc0\x0f\xff\xff\xf0\x30\x00\x00\x00\x00\x0f\xff\xff\xf0\x30\x00\x00\x00\x00\x0f\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xcf\x3c\xf0\x3f\xff\xff\xff\xff\xff\xcf\x3c\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xfc\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xff\xff\xff\x00\x00\x00\xff\xff\xff\xff\xff\xff\x00\x00\x00\xff\xff\xff\xff\xff\xff\x00\x00\x00" },
++    { 0x2a2, 44, 23, "\x00\xff\xc0\x00\x00\x00\x00\xff\xc0\x00\x00\x00\x3f\xff\xff\xc0\x00\x00\x3f\xff\xff\xc0\x00\x00\x3f\xff\xff\xc0\x00\x00\x00\x00\x00\x00\x00\x00\x3f\xff\xff\xff\xff\xf0\x3f\xff\xff\xfc\xf3\xf0\x30\x00\x00\xfc\xf3\xf0\x30\x00\x00\xff\xff\xf0\x30\xf0\xcc\xff\xff\xf0\x30\xcc\xcc\xff\xff\xf0\x30\xf0\xfc\xff\xff\xf0\x30\xcc\xfc\xff\xff\xf0\x30\xf0\xcc\xff\xff\xf0\x30\x00\x00\xfc\xf3\xf0\x30\x00\x00\xfc\xf3\xf0\x3f\xff\xff\xff\xff\xf0\x3f\xff\xff\xc0\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xf0\x00\x00\xff\xff\xff\xf0\x00\x00\xff\xff\xff\xf0\x00\x00" },
++    { 0x2a3, 52, 26, "\x00\x0f\xfc\x00\x00\x00\x00\x00\x0f\xfc\x00\x00\x00\x00\x3f\xff\xff\xff\xc0\x00\x00\x3f\xff\xff\xff\xc0\x00\x00\x3f\xff\xff\xff\xc0\x00\x00\x00\x00\x00\x00\x00\x00\x00\x3f\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xfc\xf3\xf0\x3f\xff\xff\xff\xfc\xf3\xf0\x30\x00\x00\x00\xff\xff\xf0\x30\x00\x00\x00\xff\xff\xf0\x30\x0f\x0c\xc0\xff\xff\xf0\x30\x0c\xcc\xc0\xff\xff\xf0\x30\x0f\x0f\xc0\xff\xff\xf0\x30\x0c\xcf\xc0\xff\xff\xf0\x30\x0f\x0c\xc0\xff\xff\xf0\x30\x00\x00\x00\xff\xff\xf0\x30\x00\x00\x00\xff\xff\xf0\x3f\xff\xff\xff\xfc\xf3\xf0\x3f\xff\xff\xff\xfc\xf3\xf0\x3f\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xc0\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xff\xf0\x00\x00\xff\xff\xff\xff\xf0\x00\x00\xff\xff\xff\xff\xf0\x00\x00" },
++    { 0x2a4, 68, 34, "\x00\x00\x3f\xf0\x00\x00\x00\x00\x00\x00\x00\x3f\xf0\x00\x00\x00\x00\x00\x3f\xff\xff\xff\xff\xfc\x00\x00\x00\x3f\xff\xff\xff\xff\xfc\x00\x00\x00\x3f\xff\xff\xff\xff\xfc\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xcf\x3c\xf0\x3f\xff\xff\xff\xff\xff\xcf\x3c\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x30\x00\x00\x00\x00\x0f\xff\xff\xf0\x30\x00\x00\x00\x00\x0f\xff\xff\xf0\x30\x00\x3c\x33\x00\x0f\xff\xff\xf0\x30\x00\x33\x33\x00\x0f\xff\xff\xf0\x30\x00\x3c\x3f\x00\x0f\xff\xff\xf0\x30\x00\x33\x3f\x00\x0f\xff\xff\xf0\x30\x00\x3c\x33\x00\x0f\xff\xff\xf0\x30\x00\x00\x00\x00\x0f\xff\xff\xf0\x30\x00\x00\x00\x00\x0f\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xcf\x3c\xf0\x3f\xff\xff\xff\xff\xff\xcf\x3c\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xfc\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xff\xff\xff\x00\x00\x00\xff\xff\xff\xff\xff\xff\x00\x00\x00\xff\xff\xff\xff\xff\xff\x00\x00\x00" },
++    { 0x2d0, 44, 23, "\x00\xff\xc0\x00\x00\x00\x00\xff\xc0\x00\x00\x00\x3f\xff\xff\xc0\x00\x00\x3f\xff\xff\xc0\x00\x00\x3f\xff\xff\xc0\x00\x00\x00\x00\x00\x00\x00\x00\x3f\xff\xff\xff\xff\xf0\x3f\xff\xff\xfc\xf3\xf0\x30\x00\x00\xfc\xf3\xf0\x30\x00\x00\xff\xff\xf0\x33\x0f\x33\xff\xff\xf0\x33\x30\x33\xff\xff\xf0\x3c\x3f\x3f\xff\xff\xf0\x33\x33\x03\xff\xff\xf0\x33\x3f\x03\xff\xff\xf0\x30\x00\x00\xfc\xf3\xf0\x30\x00\x00\xfc\xf3\xf0\x3f\xff\xff\xff\xff\xf0\x3f\xff\xff\xc0\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xf0\x00\x00\xff\xff\xff\xf0\x00\x00\xff\xff\xff\xf0\x00\x00" },
++    { 0x2d1, 52, 26, "\x00\x0f\xfc\x00\x00\x00\x00\x00\x0f\xfc\x00\x00\x00\x00\x3f\xff\xff\xff\xc0\x00\x00\x3f\xff\xff\xff\xc0\x00\x00\x3f\xff\xff\xff\xc0\x00\x00\x00\x00\x00\x00\x00\x00\x00\x3f\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xfc\xf3\xf0\x3f\xff\xff\xff\xfc\xf3\xf0\x30\x00\x00\x00\xff\xff\xf0\x30\x00\x00\x00\xff\xff\xf0\x33\x30\xf3\x30\xff\xff\xf0\x33\x33\x03\x30\xff\xff\xf0\x33\xc3\xf3\xf0\xff\xff\xf0\x33\x33\x30\x30\xff\xff\xf0\x33\x33\xf0\x30\xff\xff\xf0\x30\x00\x00\x00\xff\xff\xf0\x30\x00\x00\x00\xff\xff\xf0\x3f\xff\xff\xff\xfc\xf3\xf0\x3f\xff\xff\xff\xfc\xf3\xf0\x3f\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xc0\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xff\xf0\x00\x00\xff\xff\xff\xff\xf0\x00\x00\xff\xff\xff\xff\xf0\x00\x00" },
++    { 0x2d2, 68, 34, "\x00\x00\x3f\xf0\x00\x00\x00\x00\x00\x00\x00\x3f\xf0\x00\x00\x00\x00\x00\x3f\xff\xff\xff\xff\xfc\x00\x00\x00\x3f\xff\xff\xff\xff\xfc\x00\x00\x00\x3f\xff\xff\xff\xff\xfc\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xcf\x3c\xf0\x3f\xff\xff\xff\xff\xff\xcf\x3c\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x30\x00\x00\x00\x00\x0f\xff\xff\xf0\x30\x00\x00\x00\x00\x0f\xff\xff\xf0\x30\x0c\xc3\xcc\xc0\x0f\xff\xff\xf0\x30\x0c\xcc\x0c\xc0\x0f\xff\xff\xf0\x30\x0f\x0f\xcf\xc0\x0f\xff\xff\xf0\x30\x0c\xcc\xc0\xc0\x0f\xff\xff\xf0\x30\x0c\xcf\xc0\xc0\x0f\xff\xff\xf0\x30\x00\x00\x00\x00\x0f\xff\xff\xf0\x30\x00\x00\x00\x00\x0f\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xcf\x3c\xf0\x3f\xff\xff\xff\xff\xff\xcf\x3c\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xfc\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xff\xff\xff\x00\x00\x00\xff\xff\xff\xff\xff\xff\x00\x00\x00\xff\xff\xff\xff\xff\xff\x00\x00\x00" },
++    { 0x2c9, 44, 23, "\x00\xff\xc0\x00\x00\x00\x00\xff\xc0\x00\x00\x00\x3f\xff\xff\xc0\x00\x00\x3f\xff\xff\xc0\x00\x00\x3f\xff\xff\xc0\x00\x00\x00\x00\x00\x00\x00\x00\x3f\xff\xff\xff\xff\xf0\x3f\xff\xff\xfc\xf3\xf0\x30\x00\x00\xfc\xf3\xf0\x30\x00\x00\xff\xff\xf0\x33\x3f\x30\xff\xff\xf0\x33\x30\x30\xff\xff\xf0\x33\x3c\x30\xff\xff\xf0\x33\x30\x30\xff\xff\xf0\x3c\x3f\x3f\xff\xff\xf0\x30\x00\x00\xfc\xf3\xf0\x30\x00\x00\xfc\xf3\xf0\x3f\xff\xff\xff\xff\xf0\x3f\xff\xff\xc0\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xf0\x00\x00\xff\xff\xff\xf0\x00\x00\xff\xff\xff\xf0\x00\x00" },
++    { 0x2ca, 52, 26, "\x00\x0f\xfc\x00\x00\x00\x00\x00\x0f\xfc\x00\x00\x00\x00\x3f\xff\xff\xff\xc0\x00\x00\x3f\xff\xff\xff\xc0\x00\x00\x3f\xff\xff\xff\xc0\x00\x00\x00\x00\x00\x00\x00\x00\x00\x3f\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xfc\xf3\xf0\x3f\xff\xff\xff\xfc\xf3\xf0\x30\x00\x00\x00\xff\xff\xf0\x30\x00\x00\x00\xff\xff\xf0\x33\x33\xf3\x00\xff\xff\xf0\x33\x33\x03\x00\xff\xff\xf0\x33\x33\xc3\x00\xff\xff\xf0\x33\x33\x03\x00\xff\xff\xf0\x30\xc3\xf3\xf0\xff\xff\xf0\x30\x00\x00\x00\xff\xff\xf0\x30\x00\x00\x00\xff\xff\xf0\x3f\xff\xff\xff\xfc\xf3\xf0\x3f\xff\xff\xff\xfc\xf3\xf0\x3f\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xc0\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xff\xf0\x00\x00\xff\xff\xff\xff\xf0\x00\x00\xff\xff\xff\xff\xf0\x00\x00" },
++    { 0x2cb, 68, 34, "\x00\x00\x3f\xf0\x00\x00\x00\x00\x00\x00\x00\x3f\xf0\x00\x00\x00\x00\x00\x3f\xff\xff\xff\xff\xfc\x00\x00\x00\x3f\xff\xff\xff\xff\xfc\x00\x00\x00\x3f\xff\xff\xff\xff\xfc\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xcf\x3c\xf0\x3f\xff\xff\xff\xff\xff\xcf\x3c\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x30\x00\x00\x00\x00\x0f\xff\xff\xf0\x30\x00\x00\x00\x00\x0f\xff\xff\xf0\x30\x0c\xcf\xcc\x00\x0f\xff\xff\xf0\x30\x0c\xcc\x0c\x00\x0f\xff\xff\xf0\x30\x0c\xcf\x0c\x00\x0f\xff\xff\xf0\x30\x0c\xcc\x0c\x00\x0f\xff\xff\xf0\x30\x03\x0f\xcf\xc0\x0f\xff\xff\xf0\x30\x00\x00\x00\x00\x0f\xff\xff\xf0\x30\x00\x00\x00\x00\x0f\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xcf\x3c\xf0\x3f\xff\xff\xff\xff\xff\xcf\x3c\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xfc\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xff\xff\xff\x00\x00\x00\xff\xff\xff\xff\xff\xff\x00\x00\x00\xff\xff\xff\xff\xff\xff\x00\x00\x00" },
++    { 0x2ae, 44, 23, "\x00\xff\xc0\x00\x00\x00\x00\xff\xc0\x00\x00\x00\x3f\xff\xff\xc0\x00\x00\x3f\xff\xff\xc0\x00\x00\x3f\xff\xff\xc0\x00\x00\x00\x00\x00\x00\x00\x00\x3f\xff\xff\xff\xff\xf0\x3f\xff\xff\xfc\xf3\xf0\x30\x00\x00\xfc\xf3\xf0\x30\x00\x00\xff\xff\xf0\x33\x3f\x3f\xff\xff\xf0\x33\x33\x33\xff\xff\xf0\x3f\x33\x33\xff\xff\xf0\x33\x33\x33\xff\xff\xf0\x33\x3f\x3f\xff\xff\xf0\x30\x00\x00\xfc\xf3\xf0\x30\x00\x00\xfc\xf3\xf0\x3f\xff\xff\xff\xff\xf0\x3f\xff\xff\xc0\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xf0\x00\x00\xff\xff\xff\xf0\x00\x00\xff\xff\xff\xf0\x00\x00" },
++    { 0x2af, 52, 26, "\x00\x0f\xfc\x00\x00\x00\x00\x00\x0f\xfc\x00\x00\x00\x00\x3f\xff\xff\xff\xc0\x00\x00\x3f\xff\xff\xff\xc0\x00\x00\x3f\xff\xff\xff\xc0\x00\x00\x00\x00\x00\x00\x00\x00\x00\x3f\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xfc\xf3\xf0\x3f\xff\xff\xff\xfc\xf3\xf0\x30\x00\x00\x00\xff\xff\xf0\x30\x00\x00\x00\xff\xff\xf0\x33\x33\xf3\xf0\xff\xff\xf0\x33\x33\x33\x30\xff\xff\xf0\x33\xf3\x33\x30\xff\xff\xf0\x30\x33\x33\x30\xff\xff\xf0\x30\x33\xf3\xf0\xff\xff\xf0\x30\x00\x00\x00\xff\xff\xf0\x30\x00\x00\x00\xff\xff\xf0\x3f\xff\xff\xff\xfc\xf3\xf0\x3f\xff\xff\xff\xfc\xf3\xf0\x3f\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xc0\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xff\xf0\x00\x00\xff\xff\xff\xff\xf0\x00\x00\xff\xff\xff\xff\xf0\x00\x00" },
++    { 0x2b0, 68, 34, "\x00\x00\x3f\xf0\x00\x00\x00\x00\x00\x00\x00\x3f\xf0\x00\x00\x00\x00\x00\x3f\xff\xff\xff\xff\xfc\x00\x00\x00\x3f\xff\xff\xff\xff\xfc\x00\x00\x00\x3f\xff\xff\xff\xff\xfc\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xcf\x3c\xf0\x3f\xff\xff\xff\xff\xff\xcf\x3c\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x30\x00\x00\x00\x00\x0f\xff\xff\xf0\x30\x00\x00\x00\x00\x0f\xff\xff\xf0\x30\x0c\xcf\xcf\xc0\x0f\xff\xff\xf0\x30\x0c\xcc\xcc\xc0\x0f\xff\xff\xf0\x30\x0f\xcc\xcc\xc0\x0f\xff\xff\xf0\x30\x00\xcc\xcc\xc0\x0f\xff\xff\xf0\x30\x00\xcf\xcf\xc0\x0f\xff\xff\xf0\x30\x00\x00\x00\x00\x0f\xff\xff\xf0\x30\x00\x00\x00\x00\x0f\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xcf\x3c\xf0\x3f\xff\xff\xff\xff\xff\xcf\x3c\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xfc\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xff\xff\xff\x00\x00\x00\xff\xff\xff\xff\xff\xff\x00\x00\x00\xff\xff\xff\xff\xff\xff\x00\x00\x00" },
++    { 0x2a8, 44, 23, "\x00\xff\xc0\x00\x00\x00\x00\xff\xc0\x00\x00\x00\x3f\xff\xff\xc0\x00\x00\x3f\xff\xff\xc0\x00\x00\x3f\xff\xff\xc0\x00\x00\x00\x00\x00\x00\x00\x00\x3f\xff\xff\xff\xff\xf0\x3f\xff\xff\xfc\xf3\xf0\x30\x00\x00\xfc\xf3\xf0\x30\x00\x00\xff\xff\xf0\x3f\x30\x3c\xff\xff\xf0\x30\x30\x33\xff\xff\xf0\x33\x30\x33\xff\xff\xf0\x33\x30\x33\xff\xff\xf0\x3f\x3f\x3c\xff\xff\xf0\x30\x00\x00\xfc\xf3\xf0\x30\x00\x00\xfc\xf3\xf0\x3f\xff\xff\xff\xff\xf0\x3f\xff\xff\xc0\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xf0\x00\x00\xff\xff\xff\xf0\x00\x00\xff\xff\xff\xf0\x00\x00" },
++    { 0x2a9, 52, 26, "\x00\x0f\xfc\x00\x00\x00\x00\x00\x0f\xfc\x00\x00\x00\x00\x3f\xff\xff\xff\xc0\x00\x00\x3f\xff\xff\xff\xc0\x00\x00\x3f\xff\xff\xff\xc0\x00\x00\x00\x00\x00\x00\x00\x00\x00\x3f\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xfc\xf3\xf0\x3f\xff\xff\xff\xfc\xf3\xf0\x30\x00\x00\x00\xff\xff\xf0\x30\x00\x00\x00\xff\xff\xf0\x30\xf3\x03\xc0\xff\xff\xf0\x33\x03\x03\x30\xff\xff\xf0\x33\x33\x03\x30\xff\xff\xf0\x33\x33\x03\x30\xff\xff\xf0\x30\xf3\xf3\xc0\xff\xff\xf0\x30\x00\x00\x00\xff\xff\xf0\x30\x00\x00\x00\xff\xff\xf0\x3f\xff\xff\xff\xfc\xf3\xf0\x3f\xff\xff\xff\xfc\xf3\xf0\x3f\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xc0\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xff\xf0\x00\x00\xff\xff\xff\xff\xf0\x00\x00\xff\xff\xff\xff\xf0\x00\x00" },
++    { 0x2aa, 68, 34, "\x00\x00\x3f\xf0\x00\x00\x00\x00\x00\x00\x00\x3f\xf0\x00\x00\x00\x00\x00\x3f\xff\xff\xff\xff\xfc\x00\x00\x00\x3f\xff\xff\xff\xff\xfc\x00\x00\x00\x3f\xff\xff\xff\xff\xfc\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xcf\x3c\xf0\x3f\xff\xff\xff\xff\xff\xcf\x3c\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x30\x00\x00\x00\x00\x0f\xff\xff\xf0\x30\x00\x00\x00\x00\x0f\xff\xff\xf0\x30\x03\xcc\x0f\x00\x0f\xff\xff\xf0\x30\x0c\x0c\x0c\xc0\x0f\xff\xff\xf0\x30\x0c\xcc\x0c\xc0\x0f\xff\xff\xf0\x30\x0c\xcc\x0c\xc0\x0f\xff\xff\xf0\x30\x03\xcf\xcf\x00\x0f\xff\xff\xf0\x30\x00\x00\x00\x00\x0f\xff\xff\xf0\x30\x00\x00\x00\x00\x0f\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xcf\x3c\xf0\x3f\xff\xff\xff\xff\xff\xcf\x3c\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xfc\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xff\xff\xff\x00\x00\x00\xff\xff\xff\xff\xff\xff\x00\x00\x00\xff\xff\xff\xff\xff\xff\x00\x00\x00" },
++    { 0x2cc, 44, 23, "\x00\xff\xc0\x00\x00\x00\x00\xff\xc0\x00\x00\x00\x3f\xff\xff\xc0\x00\x00\x3f\xff\xff\xc0\x00\x00\x3f\xff\xff\xc0\x00\x00\x00\x00\x00\x00\x00\x00\x3f\xff\xff\xff\xff\xf0\x3f\xff\xff\xfc\xf3\xf0\x30\x00\x00\xfc\xf3\xf0\x30\x00\x00\xff\xff\xf0\x33\x0c\x33\xff\xff\xf0\x3f\x33\x33\xff\xff\xf0\x3f\x3f\x0c\xff\xff\xf0\x33\x33\x33\xff\xff\xf0\x33\x33\x33\xff\xff\xf0\x30\x00\x00\xfc\xf3\xf0\x30\x00\x00\xfc\xf3\xf0\x3f\xff\xff\xff\xff\xf0\x3f\xff\xff\xc0\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xf0\x00\x00\xff\xff\xff\xf0\x00\x00\xff\xff\xff\xf0\x00\x00" },
++    { 0x2cd, 52, 26, "\x00\x0f\xfc\x00\x00\x00\x00\x00\x0f\xfc\x00\x00\x00\x00\x3f\xff\xff\xff\xc0\x00\x00\x3f\xff\xff\xff\xc0\x00\x00\x3f\xff\xff\xff\xc0\x00\x00\x00\x00\x00\x00\x00\x00\x00\x3f\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xfc\xf3\xf0\x3f\xff\xff\xff\xfc\xf3\xf0\x30\x00\x00\x00\xff\xff\xf0\x30\x00\x00\x00\xff\xff\xf0\x33\x30\xc3\x30\xff\xff\xf0\x33\xf3\x33\x30\xff\xff\xf0\x33\xf3\xf0\xc0\xff\xff\xf0\x33\x33\x33\x30\xff\xff\xf0\x33\x33\x33\x30\xff\xff\xf0\x30\x00\x00\x00\xff\xff\xf0\x30\x00\x00\x00\xff\xff\xf0\x3f\xff\xff\xff\xfc\xf3\xf0\x3f\xff\xff\xff\xfc\xf3\xf0\x3f\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xc0\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xff\xf0\x00\x00\xff\xff\xff\xff\xf0\x00\x00\xff\xff\xff\xff\xf0\x00\x00" },
++    { 0x2ce, 68, 34, "\x00\x00\x3f\xf0\x00\x00\x00\x00\x00\x00\x00\x3f\xf0\x00\x00\x00\x00\x00\x3f\xff\xff\xff\xff\xfc\x00\x00\x00\x3f\xff\xff\xff\xff\xfc\x00\x00\x00\x3f\xff\xff\xff\xff\xfc\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xcf\x3c\xf0\x3f\xff\xff\xff\xff\xff\xcf\x3c\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x30\x00\x00\x00\x00\x0f\xff\xff\xf0\x30\x00\x00\x00\x00\x0f\xff\xff\xf0\x30\x0c\xc3\x0c\xc0\x0f\xff\xff\xf0\x30\x0f\xcc\xcc\xc0\x0f\xff\xff\xf0\x30\x0f\xcf\xc3\x00\x0f\xff\xff\xf0\x30\x0c\xcc\xcc\xc0\x0f\xff\xff\xf0\x30\x0c\xcc\xcc\xc0\x0f\xff\xff\xf0\x30\x00\x00\x00\x00\x0f\xff\xff\xf0\x30\x00\x00\x00\x00\x0f\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xcf\x3c\xf0\x3f\xff\xff\xff\xff\xff\xcf\x3c\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xfc\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xff\xff\xff\x00\x00\x00\xff\xff\xff\xff\xff\xff\x00\x00\x00\xff\xff\xff\xff\xff\xff\x00\x00\x00" },
++    { 0x2ab, 44, 23, "\x00\xff\xc0\x00\x00\x00\x00\xff\xc0\x00\x00\x00\x3f\xff\xff\xc0\x00\x00\x3f\xff\xff\xc0\x00\x00\x3f\xff\xff\xc0\x00\x00\x00\x00\x00\x00\x00\x00\x3f\xff\xff\xff\xff\xf0\x3f\xff\xff\xfc\xf3\xf0\x30\x00\x00\xfc\xf3\xf0\x30\x00\x00\xff\xff\xf0\x3f\x33\x3c\xff\xff\xf0\x30\x33\x33\xff\xff\xf0\x3c\x33\x3c\xff\xff\xf0\x33\x33\x30\xff\xff\xf0\x3c\x3f\x30\xff\xff\xf0\x30\x00\x00\xfc\xf3\xf0\x30\x00\x00\xfc\xf3\xf0\x3f\xff\xff\xff\xff\xf0\x3f\xff\xff\xc0\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xf0\x00\x00\xff\xff\xff\xf0\x00\x00\xff\xff\xff\xf0\x00\x00" },
++    { 0x2ac, 52, 26, "\x00\x0f\xfc\x00\x00\x00\x00\x00\x0f\xfc\x00\x00\x00\x00\x3f\xff\xff\xff\xc0\x00\x00\x3f\xff\xff\xff\xc0\x00\x00\x3f\xff\xff\xff\xc0\x00\x00\x00\x00\x00\x00\x00\x00\x00\x3f\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xfc\xf3\xf0\x3f\xff\xff\xff\xfc\xf3\xf0\x30\x00\x00\x00\xff\xff\xf0\x30\x00\x00\x00\xff\xff\xf0\x30\xf3\x33\xc0\xff\xff\xf0\x33\x03\x33\x30\xff\xff\xf0\x30\xc3\x33\xc0\xff\xff\xf0\x30\x33\x33\x00\xff\xff\xf0\x33\xc3\xf3\x00\xff\xff\xf0\x30\x00\x00\x00\xff\xff\xf0\x30\x00\x00\x00\xff\xff\xf0\x3f\xff\xff\xff\xfc\xf3\xf0\x3f\xff\xff\xff\xfc\xf3\xf0\x3f\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xc0\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xff\xf0\x00\x00\xff\xff\xff\xff\xf0\x00\x00\xff\xff\xff\xff\xf0\x00\x00" },
++    { 0x2ad, 68, 34, "\x00\x00\x3f\xf0\x00\x00\x00\x00\x00\x00\x00\x3f\xf0\x00\x00\x00\x00\x00\x3f\xff\xff\xff\xff\xfc\x00\x00\x00\x3f\xff\xff\xff\xff\xfc\x00\x00\x00\x3f\xff\xff\xff\xff\xfc\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xcf\x3c\xf0\x3f\xff\xff\xff\xff\xff\xcf\x3c\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x30\x00\x00\x00\x00\x0f\xff\xff\xf0\x30\x00\x00\x00\x00\x0f\xff\xff\xf0\x30\x03\xcc\xcf\x00\x0f\xff\xff\xf0\x30\x0c\x0c\xcc\xc0\x0f\xff\xff\xf0\x30\x03\x0c\xcf\x00\x0f\xff\xff\xf0\x30\x00\xcc\xcc\x00\x0f\xff\xff\xf0\x30\x0f\x0f\xcc\x00\x0f\xff\xff\xf0\x30\x00\x00\x00\x00\x0f\xff\xff\xf0\x30\x00\x00\x00\x00\x0f\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xcf\x3c\xf0\x3f\xff\xff\xff\xff\xff\xcf\x3c\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xfc\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xff\xff\xff\x00\x00\x00\xff\xff\xff\xff\xff\xff\x00\x00\x00\xff\xff\xff\xff\xff\xff\x00\x00\x00" },
++    { 0x29f, 44, 23, "\x00\xff\xc0\x00\x00\x00\x00\xff\xc0\x00\x00\x00\x3f\xff\xff\xc0\x00\x00\x3f\xff\xff\xc0\x00\x00\x3f\xff\xff\xc0\x00\x00\x00\x00\x00\x00\x00\x00\x3f\xff\xff\xff\xff\xf0\x3f\xff\xff\xfc\xf3\xf0\x30\x00\x00\xfc\xf3\xf0\x30\x00\x00\xff\xff\xf0\x3c\x3c\x0c\xff\xff\xf0\x33\x33\x33\xff\xff\xf0\x3c\x3c\x33\xff\xff\xf0\x30\x33\x33\xff\xff\xf0\x30\x33\x0c\xff\xff\xf0\x30\x00\x00\xfc\xf3\xf0\x30\x00\x00\xfc\xf3\xf0\x3f\xff\xff\xff\xff\xf0\x3f\xff\xff\xc0\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xf0\x00\x00\xff\xff\xff\xf0\x00\x00\xff\xff\xff\xf0\x00\x00" },
++    { 0x2a0, 52, 26, "\x00\x0f\xfc\x00\x00\x00\x00\x00\x0f\xfc\x00\x00\x00\x00\x3f\xff\xff\xff\xc0\x00\x00\x3f\xff\xff\xff\xc0\x00\x00\x3f\xff\xff\xff\xc0\x00\x00\x00\x00\x00\x00\x00\x00\x00\x3f\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xfc\xf3\xf0\x3f\xff\xff\xff\xfc\xf3\xf0\x30\x00\x00\x00\xff\xff\xf0\x30\x00\x00\x00\xff\xff\xf0\x33\xc3\xc0\xc0\xff\xff\xf0\x33\x33\x33\x30\xff\xff\xf0\x33\xc3\xc3\x30\xff\xff\xf0\x33\x03\x33\x30\xff\xff\xf0\x33\x03\x30\xc0\xff\xff\xf0\x30\x00\x00\x00\xff\xff\xf0\x30\x00\x00\x00\xff\xff\xf0\x3f\xff\xff\xff\xfc\xf3\xf0\x3f\xff\xff\xff\xfc\xf3\xf0\x3f\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xc0\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xff\xf0\x00\x00\xff\xff\xff\xff\xf0\x00\x00\xff\xff\xff\xff\xf0\x00\x00" },
++    { 0x2a1, 68, 34, "\x00\x00\x3f\xf0\x00\x00\x00\x00\x00\x00\x00\x3f\xf0\x00\x00\x00\x00\x00\x3f\xff\xff\xff\xff\xfc\x00\x00\x00\x3f\xff\xff\xff\xff\xfc\x00\x00\x00\x3f\xff\xff\xff\xff\xfc\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xcf\x3c\xf0\x3f\xff\xff\xff\xff\xff\xcf\x3c\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x30\x00\x00\x00\x00\x0f\xff\xff\xf0\x30\x00\x00\x00\x00\x0f\xff\xff\xf0\x30\x0f\x0f\x03\x00\x0f\xff\xff\xf0\x30\x0c\xcc\xcc\xc0\x0f\xff\xff\xf0\x30\x0f\x0f\x0c\xc0\x0f\xff\xff\xf0\x30\x0c\x0c\xcc\xc0\x0f\xff\xff\xf0\x30\x0c\x0c\xc3\x00\x0f\xff\xff\xf0\x30\x00\x00\x00\x00\x0f\xff\xff\xf0\x30\x00\x00\x00\x00\x0f\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xcf\x3c\xf0\x3f\xff\xff\xff\xff\xff\xcf\x3c\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xfc\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xff\xff\xff\x00\x00\x00\xff\xff\xff\xff\xff\xff\x00\x00\x00\xff\xff\xff\xff\xff\xff\x00\x00\x00" },
++    { 0x2a5, 44, 23, "\x00\xff\xc0\x00\x00\x00\x00\xff\xc0\x00\x00\x00\x3f\xff\xff\xc0\x00\x00\x3f\xff\xff\xc0\x00\x00\x3f\xff\xff\xc0\x00\x00\x00\x00\x00\x00\x00\x00\x3f\xff\xff\xff\xff\xf0\x3f\xff\xff\xfc\xf3\xf0\x30\x00\x00\xfc\xf3\xf0\x30\x00\x00\xff\xff\xf0\x3c\x3f\x3f\xff\xff\xf0\x33\x30\x33\xff\xff\xf0\x3c\x3c\x33\xff\xff\xf0\x30\x03\x33\xff\xff\xf0\x3f\x3c\x3f\xff\xff\xf0\x30\x00\x00\xfc\xf3\xf0\x30\x00\x00\xfc\xf3\xf0\x3f\xff\xff\xff\xff\xf0\x3f\xff\xff\xc0\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xf0\x00\x00\xff\xff\xff\xf0\x00\x00\xff\xff\xff\xf0\x00\x00" },
++    { 0x2a6, 52, 26, "\x00\x0f\xfc\x00\x00\x00\x00\x00\x0f\xfc\x00\x00\x00\x00\x3f\xff\xff\xff\xc0\x00\x00\x3f\xff\xff\xff\xc0\x00\x00\x3f\xff\xff\xff\xc0\x00\x00\x00\x00\x00\x00\x00\x00\x00\x3f\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xfc\xf3\xf0\x3f\xff\xff\xff\xfc\xf3\xf0\x30\x00\x00\x00\xff\xff\xf0\x30\x00\x00\x00\xff\xff\xf0\x33\xc3\xf3\xf0\xff\xff\xf0\x30\x33\x03\x30\xff\xff\xf0\x30\xc3\xc3\x30\xff\xff\xf0\x33\x00\x33\x30\xff\xff\xf0\x33\xf3\xc3\xf0\xff\xff\xf0\x30\x00\x00\x00\xff\xff\xf0\x30\x00\x00\x00\xff\xff\xf0\x3f\xff\xff\xff\xfc\xf3\xf0\x3f\xff\xff\xff\xfc\xf3\xf0\x3f\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xc0\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xff\xf0\x00\x00\xff\xff\xff\xff\xf0\x00\x00\xff\xff\xff\xff\xf0\x00\x00" },
++    { 0x2a7, 68, 34, "\x00\x00\x3f\xf0\x00\x00\x00\x00\x00\x00\x00\x3f\xf0\x00\x00\x00\x00\x00\x3f\xff\xff\xff\xff\xfc\x00\x00\x00\x3f\xff\xff\xff\xff\xfc\x00\x00\x00\x3f\xff\xff\xff\xff\xfc\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xcf\x3c\xf0\x3f\xff\xff\xff\xff\xff\xcf\x3c\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x30\x00\x00\x00\x00\x0f\xff\xff\xf0\x30\x00\x00\x00\x00\x0f\xff\xff\xf0\x30\x0f\x0f\xcf\xc0\x0f\xff\xff\xf0\x30\x00\xcc\x0c\xc0\x0f\xff\xff\xf0\x30\x03\x0f\x0c\xc0\x0f\xff\xff\xf0\x30\x0c\x00\xcc\xc0\x0f\xff\xff\xf0\x30\x0f\xcf\x0f\xc0\x0f\xff\xff\xf0\x30\x00\x00\x00\x00\x0f\xff\xff\xf0\x30\x00\x00\x00\x00\x0f\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xff\xcf\x3c\xf0\x3f\xff\xff\xff\xff\xff\xcf\x3c\xf0\x3f\xff\xff\xff\xff\xff\xff\xff\xf0\x3f\xff\xff\xff\xff\xfc\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\xff\xff\xff\xff\x00\x00\x00\xff\xff\xff\xff\xff\xff\x00\x00\x00\xff\xff\xff\xff\xff\xff\x00\x00\x00" },
++    // Grain and bloom (icons_s.py)
++    { 0x3d9, 52, 26, "\xff\xff\xff\xff\xff\xff\xf0\xc0\x00\x00\x00\x00\x00\x30\xc0\x00\x00\x00\x00\x00\x30\xc0\x00\x00\x00\x00\x00\x30\xc0\x00\x00\x00\x00\x00\x30\xc0\x00\x00\x00\x00\x00\x30\xc0\x00\x00\x00\x00\x00\x30\xc0\x00\x00\x00\x00\x00\x30\xc0\x00\x00\x00\x00\x00\x30\xc0\x00\x00\x00\x00\x00\x30\xc0\x00\xc3\xf3\xf0\x00\x30\xc0\x03\x33\x03\x00\x00\x30\xc0\x03\x33\xc3\xc0\x00\x30\xc0\x03\x33\x03\x00\x00\x30\xc0\x00\xc3\x03\x00\x00\x30\xc0\x00\x00\x00\x00\x00\x30\xc0\x00\x00\x00\x00\x00\x30\xc0\x00\x00\x00\x00\x00\x30\xc0\x00\x00\x00\x00\x00\x30\xc0\x00\x00\x00\x00\x00\x30\xc0\x00\x00\x00\x00\x00\x30\xc0\x00\x00\x00\x00\x00\x30\xc0\x00\x00\x00\x00\x00\x30\xc0\x00\x00\x00\x00\x00\x30\xc0\x00\x00\x00\x00\x00\x30\xff\xff\xff\xff\xff\xff\xf0" },
++    { 0x6de, 52, 26, "\xff\xff\xff\xff\xff\xff\xf0\xc0\x00\x00\x00\x00\x00\x30\xc0\x00\x00\x00\x00\x00\x30\xc0\x00\x00\x00\x00\x00\x30\xc0\x00\x00\x00\x00\x00\x30\xc0\x00\x00\x00\x00\x00\x30\xc0\x00\x00\x00\x00\x00\x30\xc0\x00\x00\x00\x00\x00\x30\xc0\x00\x00\x00\x00\x00\x30\xc0\x00\x00\x00\x00\x00\x30\xc0\x00\xc3\xf3\xf0\x00\x30\xc0\x03\x33\x03\x00\x00\x30\xc0\x03\x33\xc3\xc0\x00\x30\xc0\x03\x33\x03\x00\x00\x30\xc0\x00\xc3\x03\x00\x00\x30\xc0\x00\x00\x00\x00\x00\x30\xc0\x00\x00\x00\x00\x00\x30\xc0\x00\x00\x00\x00\x00\x30\xc0\x00\x00\x00\x00\x00\x30\xc0\x00\x00\x00\x00\x00\x30\xc0\x00\x00\x00\x00\x00\x30\xc0\x00\x00\x00\x00\x00\x30\xc0\x00\x00\x00\x00\x00\x30\xc0\x00\x00\x00\x00\x00\x30\xc0\x00\x00\x00\x00\x00\x30\xff\xff\xff\xff\xff\xff\xf0" },
++    { 0x3da, 68, 34, "\xff\xff\xff\xff\xff\xff\xff\xff\xf0\xc0\x00\x00\x00\x00\x00\x00\x00\x30\xc0\x00\x00\x00\x00\x00\x00\x00\x30\xc0\x00\x00\x00\x00\x00\x00\x00\x30\xc0\x00\x00\x00\x00\x00\x00\x00\x30\xc0\x00\x00\x00\x00\x00\x00\x00\x30\xc0\x00\x00\x00\x00\x00\x00\x00\x30\xc0\x00\x00\x00\x00\x00\x00\x00\x30\xc0\x00\x00\x00\x00\x00\x00\x00\x30\xc0\x00\x00\x00\x00\x00\x00\x00\x30\xc0\x00\x00\x00\x00\x00\x00\x00\x30\xc0\x00\x00\x00\x00\x00\x00\x00\x30\xc0\x00\x00\x00\x00\x00\x00\x00\x30\xc0\x00\x00\x00\x00\x00\x00\x00\x30\xc0\x00\x00\xc3\xf3\xf0\x00\x00\x30\xc0\x00\x03\x33\x03\x00\x00\x00\x30\xc0\x00\x03\x33\xc3\xc0\x00\x00\x30\xc0\x00\x03\x33\x03\x00\x00\x00\x30\xc0\x00\x00\xc3\x03\x00\x00\x00\x30\xc0\x00\x00\x00\x00\x00\x00\x00\x30\xc0\x00\x00\x00\x00\x00\x00\x00\x30\xc0\x00\x00\x00\x00\x00\x00\x00\x30\xc0\x00\x00\x00\x00\x00\x00\x00\x30\xc0\x00\x00\x00\x00\x00\x00\x00\x30\xc0\x00\x00\x00\x00\x00\x00\x00\x30\xc0\x00\x00\x00\x00\x00\x00\x00\x30\xc0\x00\x00\x00\x00\x00\x00\x00\x30\xc0\x00\x00\x00\x00\x00\x00\x00\x30\xc0\x00\x00\x00\x00\x00\x00\x00\x30\xc0\x00\x00\x00\x00\x00\x00\x00\x30\xc0\x00\x00\x00\x00\x00\x00\x00\x30\xc0\x00\x00\x00\x00\x00\x00\x00\x30\xc0\x00\x00\x00\x00\x00\x00\x00\x30\xff\xff\xff\xff\xff\xff\xff\xff\xf0" },
++    { 0x3d1, 52, 26, "\xff\xff\xff\xff\xff\xff\xf0\xc0\x00\x00\x00\x00\x00\x30\xc0\x00\x00\xc0\x00\x00\x30\xc0\x00\x0c\x00\x03\x30\x30\xc3\x03\xc0\x00\x00\x00\x30\xc0\xc0\x00\x00\x00\x00\x30\xc0\xc0\x00\x00\x00\x03\x30\xc0\xc0\x00\x00\x0c\x0f\x30\xc0\x0c\x00\x30\x00\x00\x30\xc0\xf3\x0c\x3c\x00\x0c\x30\xc0\x00\x0c\x00\x00\x03\x30\xcc\x00\x30\x00\x3f\x00\x30\xc3\x00\x00\x00\x30\x00\x30\xc0\x00\x00\x30\x0c\x03\x30\xc3\x00\xc0\x00\x03\x00\x30\xc0\x00\x0c\x00\x33\x00\x30\xc3\x00\x03\xc0\x00\xc3\x30\xc0\x00\x03\x00\x0c\x00\x30\xc0\xfc\x30\x0c\x00\x03\x30\xc0\x00\x00\x00\x00\x03\x30\xc0\x30\x33\x00\xc0\xf0\x30\xc0\xc0\x03\x00\x00\xc0\x30\xcc\x3c\x03\xf0\xc0\x00\x30\xc0\x03\x0c\x0c\xf0\x00\x30\xc0\x00\x00\x00\x00\x00\x30\xff\xff\xff\xff\xff\xff\xf0" },
++    { 0x6dc, 52, 26, "\xff\xff\xff\xff\xff\xff\xf0\xc0\x00\x00\x00\x00\x00\x30\xc0\x00\x00\xc0\x00\x00\x30\xc0\x00\x0c\x00\x03\x30\x30\xc3\x03\xc0\x00\x00\x00\x30\xc0\xc0\x00\x00\x00\x00\x30\xc0\xc0\x00\x00\x00\x03\x30\xc0\xc0\x00\x00\x0c\x0f\x30\xc0\x0c\x00\x30\x00\x00\x30\xc0\xf3\x0c\x3c\x00\x0c\x30\xc0\x00\x0c\x00\x00\x03\x30\xcc\x00\x30\x00\x3f\x00\x30\xc3\x00\x00\x00\x30\x00\x30\xc0\x00\x00\x30\x0c\x03\x30\xc3\x00\xc0\x00\x03\x00\x30\xc0\x00\x0c\x00\x33\x00\x30\xc3\x00\x03\xc0\x00\xc3\x30\xc0\x00\x03\x00\x0c\x00\x30\xc0\xfc\x30\x0c\x00\x03\x30\xc0\x00\x00\x00\x00\x03\x30\xc0\x30\x33\x00\xc0\xf0\x30\xc0\xc0\x03\x00\x00\xc0\x30\xcc\x3c\x03\xf0\xc0\x00\x30\xc0\x03\x0c\x0c\xf0\x00\x30\xc0\x00\x00\x00\x00\x00\x30\xff\xff\xff\xff\xff\xff\xf0" },
++    { 0x3d2, 68, 34, "\xff\xff\xff\xff\xff\xff\xff\xff\xf0\xc0\x00\x00\x00\x00\x00\x00\x00\x30\xc0\x00\x03\x00\x00\xc0\x00\x33\x30\xc0\x30\x3c\x00\x00\x00\x03\xf0\x30\xc0\x00\x00\x00\x03\xc0\xc0\x00\x30\xc0\x00\x3c\x00\xc0\x00\x00\x0c\x30\xc0\x00\x0c\x00\x30\x00\x00\xc3\x30\xc3\x0c\x3c\x00\x0c\x00\x00\x00\x30\xc0\x00\x03\x00\xc0\x03\x00\x03\x30\xc0\xfc\x30\x00\x00\x03\x00\x03\x30\xc0\x00\x03\x00\xc0\x30\xc3\x00\x30\xc0\x00\x30\x0c\x00\x00\x0c\x00\x30\xc0\x00\x03\x00\x03\xc0\x00\xc3\x30\xc0\x00\x03\x00\x0c\x00\xc3\x0f\x30\xc0\x0c\x00\x03\x30\x00\x00\x00\x30\xc0\x03\x00\x03\x03\x30\x0c\x0f\x30\xc0\x0c\x00\x30\x00\x0c\x00\x0c\x30\xc0\x3f\x0c\x00\x03\x00\x03\x0c\x30\xcf\x00\x00\x00\xcc\xcc\x00\x00\x30\xcc\x0c\x00\x00\x00\xcf\xc0\x00\x30\xcc\x33\x00\x00\x00\xf0\x03\x3c\x30\xc0\x0f\xc0\x00\xcc\x00\x00\x0c\x30\xc0\x30\xc3\x00\x00\x33\x00\x00\x30\xc3\x0c\x00\x03\x00\x30\x03\x30\x30\xc0\x00\x0c\x33\xc0\x00\x03\xc3\x30\xc0\x00\x00\x30\x03\xc3\x0c\x00\x30\xcc\xc0\x00\x00\x00\x03\x00\x00\x30\xc0\x00\x00\x00\x00\x30\x3c\x00\x30\xc0\x0c\x00\x30\xc0\xc0\x00\xc0\x30\xc0\x00\x0c\x03\x3f\x0c\x00\x00\x30\xc0\x00\x00\x00\x00\x00\x30\x00\x30\xc0\x30\xcc\x30\xf3\x3f\x00\xcf\x30\xc0\x00\x00\x00\x00\x00\x00\x00\x30\xff\xff\xff\xff\xff\xff\xff\xff\xf0" },
++    { 0x3d5, 52, 26, "\xff\xff\xff\xff\xff\xff\xf0\xc0\x00\x00\x00\x00\x00\x30\xc3\xfc\x00\xf0\x3c\x0f\x30\xcc\x00\x0f\xf0\x3f\xfc\x30\xcf\xc3\xff\x00\x3f\xfc\x30\xcf\xf3\xfc\x00\x00\x00\x30\xcc\xf0\x00\x00\xf0\x03\x30\xcc\xfc\x00\x00\xff\x3f\x30\xcc\xff\x00\x3c\xff\x3f\x30\xcc\xff\xcf\x3f\x00\x0f\x30\xcf\xff\xcf\x3f\x00\x0f\x30\xcf\x00\x3f\x3f\xff\xf3\x30\xcf\xc0\x3c\x3f\xff\xf0\x30\xcf\xc0\x00\x3c\x3f\x03\x30\xcf\xc0\xf0\x3c\x0f\xc3\x30\xc3\xc0\xff\x0f\x3f\xc0\x30\xcf\xc0\x3f\xff\x3f\xf3\x30\xcf\xfc\x03\xff\x0f\xf3\x30\xcc\xff\x3f\xcf\x0f\xc3\x30\xcc\xff\x3f\xcf\x3c\x03\x30\xc0\x3c\x3f\xc0\xfc\xff\x30\xc0\xfc\x3f\xc0\xf0\xfc\x30\xcf\xff\x03\xfc\xf0\xf0\x30\xcf\x3f\xcf\xff\xff\xc0\x30\xc0\x00\x00\x00\x00\x00\x30\xff\xff\xff\xff\xff\xff\xf0" },
++    { 0x6dd, 52, 26, "\xff\xff\xff\xff\xff\xff\xf0\xc0\x00\x00\x00\x00\x00\x30\xc3\xfc\x00\xf0\x3c\x0f\x30\xcc\x00\x0f\xf0\x3f\xfc\x30\xcf\xc3\xff\x00\x3f\xfc\x30\xcf\xf3\xfc\x00\x00\x00\x30\xcc\xf0\x00\x00\xf0\x03\x30\xcc\xfc\x00\x00\xff\x3f\x30\xcc\xff\x00\x3c\xff\x3f\x30\xcc\xff\xcf\x3f\x00\x0f\x30\xcf\xff\xcf\x3f\x00\x0f\x30\xcf\x00\x3f\x3f\xff\xf3\x30\xcf\xc0\x3c\x3f\xff\xf0\x30\xcf\xc0\x00\x3c\x3f\x03\x30\xcf\xc0\xf0\x3c\x0f\xc3\x30\xc3\xc0\xff\x0f\x3f\xc0\x30\xcf\xc0\x3f\xff\x3f\xf3\x30\xcf\xfc\x03\xff\x0f\xf3\x30\xcc\xff\x3f\xcf\x0f\xc3\x30\xcc\xff\x3f\xcf\x3c\x03\x30\xc0\x3c\x3f\xc0\xfc\xff\x30\xc0\xfc\x3f\xc0\xf0\xfc\x30\xcf\xff\x03\xfc\xf0\xf0\x30\xcf\x3f\xcf\xff\xff\xc0\x30\xc0\x00\x00\x00\x00\x00\x30\xff\xff\xff\xff\xff\xff\xf0" },
++    { 0x3d6, 68, 34, "\xff\xff\xff\xff\xff\xff\xff\xff\xf0\xc0\x00\x00\x00\x00\x00\x00\x00\x30\xcc\xf0\x03\xcf\xf0\xf0\x03\xff\x30\xcc\x3c\x3f\xc0\x00\xf0\x03\xff\x30\xc0\x3c\x3f\xc0\x03\xf0\xf3\xfc\x30\xcf\x00\x3f\x3c\xff\xf0\xf0\xff\x30\xcf\x00\x3f\x3c\xfc\x00\x00\xff\x30\xcf\xcf\x3f\x00\x3f\xf0\xf0\xf3\x30\xcf\xcf\x3f\xc0\xff\xf3\xf3\xff\x30\xc0\xff\x3f\xc0\xf0\x03\xc3\xff\x30\xc0\xff\x3f\xc0\xf0\x3f\xf3\xc3\x30\xc0\x00\x3f\xcf\xf0\x3c\xff\xcf\x30\xcc\x00\x3f\xcf\xc3\xff\x3f\xff\x30\xcc\x3c\x3f\xc0\x0f\xff\xf3\xff\x30\xcc\x3f\x03\xc3\xff\xc0\xf3\xff\x30\xcc\x0f\xc0\x03\xff\xfc\x0f\x3f\x30\xcc\x0f\xc0\x3f\xc3\xff\x0f\x0f\x30\xcc\x3f\xcf\x3c\x03\xcf\x03\xcf\x30\xcf\xff\xcf\x00\xff\xff\x03\xcf\x30\xcf\xff\xc0\x00\xff\xff\xf0\x3c\x30\xcf\x3f\xc0\x00\x00\xff\xf3\xff\x30\xcf\x3f\xf0\x00\xff\xfc\x03\xff\x30\xc0\x3f\xf3\xc0\xff\x3f\xc0\x0f\x30\xc3\xff\xf3\xc3\xfc\x3f\xc3\xfc\x30\xc3\xff\x0f\xff\xff\x3c\x03\xff\x30\xc0\xf0\x3f\xff\xff\xf3\xcf\xf3\x30\xcf\xf0\x3c\x3c\x03\xf3\xcf\x00\x30\xcf\xf0\x00\x3c\x00\x3f\xff\x00\x30\xcc\x0f\xc0\x3c\xf0\xff\x3f\xfc\x30\xcc\xff\xcf\xff\xff\xff\x00\xfc\x30\xc0\xf0\x0f\xf3\xff\xff\xfc\x00\x30\xc0\x3c\xff\xfc\xff\xff\xfc\xff\x30\xc0\x00\x00\x00\x00\x00\x00\x00\x30\xff\xff\xff\xff\xff\xff\xff\xff\xf0" },
++    { 0x23e, 52, 26, "\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\xf0\x00\x00\x00\x0f\xf0\x00\xff\x00\x00\x00\x3c\x00\x00\x03\xc0\x00\x00\xf0\x00\x00\x00\xf0\x00\x03\xc0\x00\x00\x00\x3c\x00\x0f\x00\x00\x00\x00\x0f\x00\x0c\x00\x00\x00\x00\x03\x00\x3c\x00\x00\x00\x00\x03\xc0\x3c\x00\x00\x00\x00\x03\xc0\x30\x00\xc3\xf3\xf0\x00\xc0\x30\x03\x33\x03\x00\x00\xc0\x30\x03\x33\xc3\xc0\x00\xc0\x30\x03\x33\x03\x00\x00\xc0\x30\x00\xc3\x03\x00\x00\xc0\x30\x00\x00\x00\x00\x00\xc0\x3c\x00\x00\x00\x00\x03\xc0\x3c\x00\x00\x00\x00\x03\xc0\x0c\x00\x00\x00\x00\x03\x00\x0f\x00\x00\x00\x00\x0f\x00\x03\xc0\x00\x00\x00\x3c\x00\x00\xf0\x00\x00\x00\xf0\x00\x00\x3c\x00\x00\x03\xc0\x00\x00\x0f\xf0\x00\xff\x00\x00\x00\x00\xff\xff\xf0\x00\x00\x00\x00\x00\x00\x00\x00\x00" },
++    { 0x69e, 52, 26, "\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\xf0\x00\x00\x00\x0f\xf0\x00\xff\x00\x00\x00\x3c\x00\x00\x03\xc0\x00\x00\xf0\x00\x00\x00\xf0\x00\x03\xc0\x00\x00\x00\x3c\x00\x0f\x00\x00\x00\x00\x0f\x00\x0c\x00\x00\x00\x00\x03\x00\x3c\x00\x00\x00\x00\x03\xc0\x3c\x00\x00\x00\x00\x03\xc0\x30\x00\xc3\xf3\xf0\x00\xc0\x30\x03\x33\x03\x00\x00\xc0\x30\x03\x33\xc3\xc0\x00\xc0\x30\x03\x33\x03\x00\x00\xc0\x30\x00\xc3\x03\x00\x00\xc0\x30\x00\x00\x00\x00\x00\xc0\x3c\x00\x00\x00\x00\x03\xc0\x3c\x00\x00\x00\x00\x03\xc0\x0c\x00\x00\x00\x00\x03\x00\x0f\x00\x00\x00\x00\x0f\x00\x03\xc0\x00\x00\x00\x3c\x00\x00\xf0\x00\x00\x00\xf0\x00\x00\x3c\x00\x00\x03\xc0\x00\x00\x0f\xf0\x00\xff\x00\x00\x00\x00\xff\xff\xf0\x00\x00\x00\x00\x00\x00\x00\x00\x00" },
++    { 0x240, 68, 34, "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\xf0\x00\x00\x00\x00\x00\x0f\xf0\x00\xff\x00\x00\x00\x00\x00\xfc\x00\x00\x03\xf0\x00\x00\x00\x03\xc0\x00\x00\x00\x3c\x00\x00\x00\x0f\x00\x00\x00\x00\x0f\x00\x00\x00\x30\x00\x00\x00\x00\x00\xc0\x00\x00\xf0\x00\x00\x00\x00\x00\xf0\x00\x03\xc0\x00\x00\x00\x00\x00\x3c\x00\x03\x00\x00\x00\x00\x00\x00\x0c\x00\x0f\x00\x00\x00\x00\x00\x00\x0f\x00\x0c\x00\x00\x00\x00\x00\x00\x03\x00\x3c\x00\x00\x00\x00\x00\x00\x03\xc0\x3c\x00\x00\x00\x00\x00\x00\x03\xc0\x30\x00\x00\xc3\xf3\xf0\x00\x00\xc0\x30\x00\x03\x33\x03\x00\x00\x00\xc0\x30\x00\x03\x33\xc3\xc0\x00\x00\xc0\x30\x00\x03\x33\x03\x00\x00\x00\xc0\x30\x00\x00\xc3\x03\x00\x00\x00\xc0\x30\x00\x00\x00\x00\x00\x00\x00\xc0\x3c\x00\x00\x00\x00\x00\x00\x03\xc0\x3c\x00\x00\x00\x00\x00\x00\x03\xc0\x0c\x00\x00\x00\x00\x00\x00\x03\x00\x0f\x00\x00\x00\x00\x00\x00\x0f\x00\x03\x00\x00\x00\x00\x00\x00\x0c\x00\x03\xc0\x00\x00\x00\x00\x00\x3c\x00\x00\xf0\x00\x00\x00\x00\x00\xf0\x00\x00\x30\x00\x00\x00\x00\x00\xc0\x00\x00\x0f\x00\x00\x00\x00\x0f\x00\x00\x00\x03\xc0\x00\x00\x00\x3c\x00\x00\x00\x00\xfc\x00\x00\x03\xf0\x00\x00\x00\x00\x0f\xf0\x00\xff\x00\x00\x00\x00\x00\x00\xff\xff\xf0\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" },
++    { 0x23b, 44, 23, "\x00\x00\x00\x00\x00\x00\x00\x00\xff\xf0\x00\x00\x00\x0f\xc0\x3f\x00\x00\x00\xfc\x00\x03\xf0\x00\x03\xc0\x00\x00\x3c\x00\x0f\x00\x00\x00\x0f\x00\x0c\x00\x00\x00\x03\x00\x3c\x00\x00\x00\x03\xc0\x30\x00\x00\x00\x00\xc0\x30\x0c\x3f\x3f\x00\xc0\x30\x33\x30\x30\x00\xc0\x30\x33\x3c\x3c\x00\xc0\x30\x33\x30\x30\x00\xc0\x30\x0c\x30\x30\x00\xc0\x30\x00\x00\x00\x00\xc0\x3c\x00\x00\x00\x03\xc0\x0c\x00\x00\x00\x03\x00\x0f\x00\x00\x00\x0f\x00\x03\xc0\x00\x00\x3c\x00\x00\xfc\x00\x03\xf0\x00\x00\x0f\xc0\x3f\x00\x00\x00\x00\xff\xf0\x00\x00\x00\x00\x00\x00\x00\x00" },
++    { 0x238, 52, 26, "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x33\x33\x30\x00\x00\x00\x0c\xcc\xcc\xcc\x00\x00\x00\x33\x33\x33\x33\x00\x00\x00\xcc\xc0\x00\x0c\xc0\x00\x03\x30\x00\x00\x03\x30\x00\x0c\xc0\x00\x00\x00\xcc\x00\x03\x00\x00\x00\x00\x33\x00\x0c\xc0\x0f\xff\x00\x0c\xc0\x33\x00\x3f\xff\xc0\x03\x00\x0c\x00\xff\xff\xf0\x0c\xc0\x33\x00\xff\xff\xf0\x03\x00\x0c\x00\xff\xff\xf0\x0c\xc0\x33\x00\xff\xff\xf0\x03\x00\x0c\x00\xff\xff\xf0\x0c\xc0\x33\x00\xff\xff\xf0\x03\x00\x0c\x00\x3f\xff\xc0\x0c\xc0\x33\x00\x0f\xff\x00\x33\x00\x0c\xc0\x00\x00\x00\x0c\x00\x03\x30\x00\x00\x00\x33\x00\x00\xcc\x00\x00\x00\xcc\x00\x00\x33\x00\x00\x33\x30\x00\x00\x0c\xcc\xcc\xcc\xc0\x00\x00\x03\x33\x33\x33\x00\x00\x00\x00\xcc\xcc\xc0\x00\x00\x00\x00\x00\x00\x00\x00\x00" },
++    { 0x69d, 52, 26, "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x33\x33\x30\x00\x00\x00\x0c\xcc\xcc\xcc\x00\x00\x00\x33\x33\x33\x33\x00\x00\x00\xcc\xc0\x00\x0c\xc0\x00\x03\x30\x00\x00\x03\x30\x00\x0c\xc0\x00\x00\x00\xcc\x00\x03\x00\x00\x00\x00\x33\x00\x0c\xc0\x0f\xff\x00\x0c\xc0\x33\x00\x3f\xff\xc0\x03\x00\x0c\x00\xff\xff\xf0\x0c\xc0\x33\x00\xff\xff\xf0\x03\x00\x0c\x00\xff\xff\xf0\x0c\xc0\x33\x00\xff\xff\xf0\x03\x00\x0c\x00\xff\xff\xf0\x0c\xc0\x33\x00\xff\xff\xf0\x03\x00\x0c\x00\x3f\xff\xc0\x0c\xc0\x33\x00\x0f\xff\x00\x33\x00\x0c\xc0\x00\x00\x00\x0c\x00\x03\x30\x00\x00\x00\x33\x00\x00\xcc\x00\x00\x00\xcc\x00\x00\x33\x00\x00\x33\x30\x00\x00\x0c\xcc\xcc\xcc\xc0\x00\x00\x03\x33\x33\x33\x00\x00\x00\x00\xcc\xcc\xc0\x00\x00\x00\x00\x00\x00\x00\x00\x00" },
++    { 0x239, 68, 34, "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x33\x33\x30\x00\x00\x00\x00\x00\x0c\xcc\xcc\xcc\x00\x00\x00\x00\x00\x33\x33\x33\x33\x30\x00\x00\x00\x00\xcc\xcc\xcc\xcc\xcc\x00\x00\x00\x03\x33\x00\x00\x33\x33\x00\x00\x00\x0c\xcc\x00\x00\x00\xcc\xc0\x00\x00\x33\x00\x00\x00\x00\x33\x30\x00\x00\xcc\x00\x00\x00\x00\x0c\xcc\x00\x03\x30\x00\x00\x00\x00\x03\x30\x00\x0c\xcc\x00\x0f\xff\x00\x00\xcc\x00\x03\x30\x00\xff\xff\xf0\x00\x33\x00\x0c\xc0\x03\xff\xff\xfc\x00\xcc\xc0\x33\x00\x03\xff\xff\xfc\x00\x33\x00\x0c\xc0\x0f\xff\xff\xff\x00\x0c\xc0\x33\x00\x0f\xff\xff\xff\x00\x33\x00\x0c\xc0\x0f\xff\xff\xff\x00\x0c\xc0\x33\x00\x0f\xff\xff\xff\x00\x33\x00\x0c\xc0\x0f\xff\xff\xff\x00\x0c\xc0\x33\x00\x0f\xff\xff\xff\x00\x33\x00\x0c\xc0\x03\xff\xff\xfc\x00\x0c\xc0\x33\x30\x03\xff\xff\xfc\x00\x33\x00\x0c\xc0\x00\xff\xff\xf0\x00\xcc\x00\x03\x30\x00\x0f\xff\x00\x03\x33\x00\x00\xcc\x00\x00\x00\x00\x00\xcc\x00\x03\x33\x00\x00\x00\x00\x03\x30\x00\x00\xcc\xc0\x00\x00\x00\x0c\xc0\x00\x00\x33\x30\x00\x00\x03\x33\x00\x00\x00\x0c\xcc\xc0\x00\x0c\xcc\x00\x00\x00\x03\x33\x33\x33\x33\x30\x00\x00\x00\x00\xcc\xcc\xcc\xcc\xc0\x00\x00\x00\x00\x03\x33\x33\x33\x00\x00\x00\x00\x00\x00\xcc\xcc\xc0\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" },
++    { 0x237, 44, 23, "\x00\x00\x00\x00\x00\x00\x00\x00\x33\x30\x00\x00\x00\x0c\xcc\xcc\x00\x00\x00\x33\x33\x33\x30\x00\x00\xcc\x00\x00\xcc\x00\x03\x30\x00\x00\x33\x00\x0c\xc0\x00\x00\x0c\x00\x33\x00\x3f\xc0\x03\x00\x0c\x03\xff\xfc\x0c\xc0\x30\x03\xff\xfc\x03\x00\x0c\x0f\xff\xff\x00\xc0\x30\x0f\xff\xff\x03\x00\x0c\x0f\xff\xff\x00\xc0\x30\x03\xff\xfc\x03\x00\x0c\x03\xff\xfc\x0c\xc0\x33\x00\x3f\xc0\x03\x00\x0c\xc0\x00\x00\x0c\x00\x03\x30\x00\x00\x33\x00\x00\xcc\x00\x00\xcc\x00\x00\x33\x33\x33\x30\x00\x00\x0c\xcc\xcc\x00\x00\x00\x00\x33\x30\x00\x00\x00\x00\x00\x00\x00\x00" },
++    { 0x244, 52, 26, "\x0c\xcc\xcc\xcc\xcc\xcc\xc0\x33\x33\x33\x33\x33\x33\x30\xcc\xcc\xcc\xcc\xcc\xcc\xc0\x33\x33\x3f\xff\xf3\x33\x30\xcc\xcf\xff\x0f\xfc\xcc\xc0\x33\x3f\xc0\x00\x3f\x33\x30\xcc\xfc\x00\x00\x03\xcc\xc0\x33\xf0\x0f\xff\x00\xf3\x30\xcc\xf0\xff\xff\xf0\xfc\xc0\x33\xc0\xff\xff\xf0\x3f\x30\xcf\xc3\xff\xff\xfc\x3c\xc0\x33\xc3\xff\xff\xfc\x3f\x30\xcf\x03\xff\xff\xfc\x0c\xc0\x33\x03\xff\xff\xfc\x0f\x30\xcf\xc3\xff\xff\xfc\x3c\xc0\x33\xc3\xff\xff\xfc\x3f\x30\xcf\xc0\xff\xff\xf0\x3c\xc0\x33\xf0\xff\xff\xf0\xf3\x30\xcc\xf0\x0f\xff\x00\xfc\xc0\x33\x3c\x00\x00\x03\xf3\x30\xcc\xcf\xc0\x00\x3f\xcc\xc0\x33\x33\xff\x0f\xff\x33\x30\xcc\xcc\xff\xff\xcc\xcc\xc0\x33\x33\x33\x33\x33\x33\x30\xcc\xcc\xcc\xcc\xcc\xcc\xc0\x33\x33\x33\x33\x33\x33\x00" },
++    { 0x69f, 52, 26, "\x0c\xcc\xcc\xcc\xcc\xcc\xc0\x33\x33\x33\x33\x33\x33\x30\xcc\xcc\xcc\xcc\xcc\xcc\xc0\x33\x33\x3f\xff\xf3\x33\x30\xcc\xcf\xff\x0f\xfc\xcc\xc0\x33\x3f\xc0\x00\x3f\x33\x30\xcc\xfc\x00\x00\x03\xcc\xc0\x33\xf0\x0f\xff\x00\xf3\x30\xcc\xf0\xff\xff\xf0\xfc\xc0\x33\xc0\xff\xff\xf0\x3f\x30\xcf\xc3\xff\xff\xfc\x3c\xc0\x33\xc3\xff\xff\xfc\x3f\x30\xcf\x03\xff\xff\xfc\x0c\xc0\x33\x03\xff\xff\xfc\x0f\x30\xcf\xc3\xff\xff\xfc\x3c\xc0\x33\xc3\xff\xff\xfc\x3f\x30\xcf\xc0\xff\xff\xf0\x3c\xc0\x33\xf0\xff\xff\xf0\xf3\x30\xcc\xf0\x0f\xff\x00\xfc\xc0\x33\x3c\x00\x00\x03\xf3\x30\xcc\xcf\xc0\x00\x3f\xcc\xc0\x33\x33\xff\x0f\xff\x33\x30\xcc\xcc\xff\xff\xcc\xcc\xc0\x33\x33\x33\x33\x33\x33\x30\xcc\xcc\xcc\xcc\xcc\xcc\xc0\x33\x33\x33\x33\x33\x33\x00" },
++    { 0x245, 68, 34, "\x0c\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xc0\x33\x33\x33\x33\x33\x33\x33\x33\x30\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xc0\x33\x33\x33\x33\xff\x33\x33\x33\x30\xcc\xcc\xcc\xff\xff\xfc\xcc\xcc\xc0\x33\x33\x3f\xff\xff\xff\x33\x33\x30\xcc\xcc\xff\xc0\x00\x3f\xfc\xcc\xc0\x33\x33\xfc\x00\x00\x03\xff\x33\x30\xcc\xcf\xf0\x00\x00\x00\xff\xcc\xc0\x33\x3f\xc0\x3f\xff\xc0\x3f\x33\x30\xcc\xff\x00\xff\xff\xf0\x0f\xcc\xc0\x33\x3c\x03\xff\xff\xfc\x03\xf3\x30\xcc\xfc\x0f\xff\xff\xff\x03\xfc\xc0\x33\xf0\x3f\xff\xff\xff\xc0\xf3\x30\xcc\xf0\x3f\xff\xff\xff\xc0\xfc\xc0\x33\xf0\x3f\xff\xff\xff\xc0\xff\x30\xcf\xf0\x3f\xff\xff\xff\xc0\xfc\xc0\x33\xf0\x3f\xff\xff\xff\xc0\xff\x30\xcf\xf0\x3f\xff\xff\xff\xc0\xfc\xc0\x33\xf0\x3f\xff\xff\xff\xc0\xf3\x30\xcc\xf0\x3f\xff\xff\xff\xc0\xfc\xc0\x33\xfc\x0f\xff\xff\xff\x03\xf3\x30\xcc\xfc\x03\xff\xff\xfc\x03\xcc\xc0\x33\x3f\x00\xff\xff\xf0\x0f\xf3\x30\xcc\xcf\xc0\x3f\xff\xc0\x3f\xcc\xc0\x33\x3f\xf0\x00\x00\x00\xff\x33\x30\xcc\xcf\xfc\x00\x00\x03\xfc\xcc\xc0\x33\x33\xff\xc0\x00\x3f\xf3\x33\x30\xcc\xcc\xcf\xff\xff\xff\xcc\xcc\xc0\x33\x33\x33\xff\xff\xf3\x33\x33\x30\xcc\xcc\xcc\xcf\xfc\xcc\xcc\xcc\xc0\x33\x33\x33\x33\x33\x33\x33\x33\x30\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xc0\x33\x33\x33\x33\x33\x33\x33\x33\x00" },
++    { 0x243, 44, 23, "\x0c\xcc\xcc\xcc\xcc\xc0\x33\x33\x33\x33\x33\x30\xcc\xcc\xcc\xcc\xcc\xc0\x33\x33\xff\xff\x33\x30\xcc\xcf\xc0\x3f\xcc\xc0\x33\x3c\x00\x03\xf3\x30\xcc\xf0\x3f\xc0\xfc\xc0\x33\xc3\xff\xfc\x3f\x30\xcf\x0f\xff\xff\x0c\xc0\x3f\x0f\xff\xff\x0f\x30\xcf\x0f\xff\xff\x0f\xc0\x3f\x0f\xff\xff\x0f\x30\xcf\x0f\xff\xff\x0f\xc0\x3f\x0f\xff\xff\x0f\x30\xcf\x0f\xff\xff\x0c\xc0\x33\xc3\xff\xfc\x3f\x30\xcc\xf0\x3f\xc0\xfc\xc0\x33\x3c\x00\x03\xf3\x30\xcc\xcf\xc0\x3f\xcc\xc0\x33\x33\xff\xff\x33\x30\xcc\xcc\xcc\xcc\xcc\xc0\x33\x33\x33\x33\x33\x30\x0c\xcc\xcc\xcc\xcc\xc0" },
++    { 0x3d8, 52, 20, "\xff\xff\xff\x00\x00\x00\x00\xc0\x00\x03\x00\x00\x00\x00\xc0\x00\x03\x00\x00\x00\x00\xc0\x00\x03\x00\x00\x00\x00\xc0\x00\x03\x00\x00\x00\x00\xc0\x00\x03\x00\x00\x00\x00\xc0\x00\x03\x00\x00\x00\x00\xc0\x00\x03\x00\x00\x00\x00\xc0\x00\x03\x00\x00\x00\x00\xc0\x00\x03\x00\x00\x00\x00\xc0\x00\x03\x00\x00\x00\x00\xc0\x00\x03\x00\x00\x00\x00\xc0\x00\x03\x00\x00\x00\x00\xc0\x00\x03\x00\x00\x00\x00\xc0\x00\x03\x00\x00\x00\x00\xc0\x00\x03\x00\x00\x00\x00\xc0\x00\x03\x00\x00\x00\x00\xc0\x00\x03\x00\x00\x00\x00\xc0\x00\x03\x00\x00\x00\x00\xff\xff\xff\x00\x00\x00\x00" },
++    { 0x3d7, 52, 20, "\xff\xf0\x00\x00\x00\x00\x00\xc0\x30\x00\x00\x00\x00\x00\xc0\x30\x00\x00\x00\x00\x00\xc0\x30\x00\x00\x00\x00\x00\xc0\x30\x00\x00\x00\x00\x00\xc0\x30\x00\x00\x00\x00\x00\xc0\x30\x00\x00\x00\x00\x00\xc0\x30\x00\x00\x00\x00\x00\xc0\x30\x00\x00\x00\x00\x00\xc0\x30\x00\x00\x00\x00\x00\xc0\x30\x00\x00\x00\x00\x00\xc0\x30\x00\x00\x00\x00\x00\xc0\x30\x00\x00\x00\x00\x00\xc0\x30\x00\x00\x00\x00\x00\xc0\x30\x00\x00\x00\x00\x00\xc0\x30\x00\x00\x00\x00\x00\xc0\x30\x00\x00\x00\x00\x00\xc0\x30\x00\x00\x00\x00\x00\xc0\x30\x00\x00\x00\x00\x00\xff\xf0\x00\x00\x00\x00\x00" },
++    { 0x3d0, 52, 20, "\xff\xff\xff\x00\x00\x00\x00\xc0\x00\x03\x00\x00\x00\x00\xc0\x33\x03\x00\x00\x00\x00\xcc\x00\x03\x00\x00\x00\x00\xcc\x00\x03\x00\x00\x00\x00\xc0\xc0\x03\x00\x00\x00\x00\xc0\x03\x03\x00\x00\x00\x00\xc0\xc0\x03\x00\x00\x00\x00\xc3\x0c\x03\x00\x00\x00\x00\xc3\xc0\x03\x00\x00\x00\x00\xc0\x00\x33\x00\x00\x00\x00\xcc\x00\x03\x00\x00\x00\x00\xc0\x00\x03\x00\x00\x00\x00\xc0\xc0\x03\x00\x00\x00\x00\xc0\x00\x03\x00\x00\x00\x00\xc0\x0c\x03\x00\x00\x00\x00\xc0\x00\xc3\x00\x00\x00\x00\xc0\x00\x03\x00\x00\x00\x00\xc0\x00\x03\x00\x00\x00\x00\xff\xff\xff\x00\x00\x00\x00" },
++    { 0x3cf, 52, 20, "\xff\xf0\x00\x00\x00\x00\x00\xc0\x30\x00\x00\x00\x00\x00\xc0\x30\x00\x00\x00\x00\x00\xc0\x30\x00\x00\x00\x00\x00\xc0\x30\x00\x00\x00\x00\x00\xc0\x30\x00\x00\x00\x00\x00\xcc\x30\x00\x00\x00\x00\x00\xc0\x30\x00\x00\x00\x00\x00\xcc\x30\x00\x00\x00\x00\x00\xc0\x30\x00\x00\x00\x00\x00\xc0\x30\x00\x00\x00\x00\x00\xc0\x30\x00\x00\x00\x00\x00\xc0\x30\x00\x00\x00\x00\x00\xc0\x30\x00\x00\x00\x00\x00\xc0\x30\x00\x00\x00\x00\x00\xc0\x30\x00\x00\x00\x00\x00\xc3\x30\x00\x00\x00\x00\x00\xc0\x30\x00\x00\x00\x00\x00\xc0\x30\x00\x00\x00\x00\x00\xff\xf0\x00\x00\x00\x00\x00" },
++    { 0x3d4, 52, 20, "\xff\xff\xff\x00\x00\x00\x00\xc0\x00\x03\x00\x00\x00\x00\xc0\x3f\xc3\x00\x00\x00\x00\xcf\x3f\xc3\x00\x00\x00\x00\xcf\x00\x03\x00\x00\x00\x00\xcf\xf0\x33\x00\x00\x00\x00\xc0\xf3\xf3\x00\x00\x00\x00\xc0\xf3\xc3\x00\x00\x00\x00\xcf\xff\x03\x00\x00\x00\x00\xcf\xff\x03\x00\x00\x00\x00\xc3\xfc\x33\x00\x00\x00\x00\xcf\x00\x33\x00\x00\x00\x00\xcf\x00\x03\x00\x00\x00\x00\xc0\xf0\x03\x00\x00\x00\x00\xc0\xf0\x03\x00\x00\x00\x00\xc3\xff\xc3\x00\x00\x00\x00\xc3\xcf\xf3\x00\x00\x00\x00\xcc\x0f\xf3\x00\x00\x00\x00\xc0\x00\x03\x00\x00\x00\x00\xff\xff\xff\x00\x00\x00\x00" },
++    { 0x3d3, 52, 20, "\xff\xf0\x00\x00\x00\x00\x00\xc0\x30\x00\x00\x00\x00\x00\xcf\x30\x00\x00\x00\x00\x00\xcc\x30\x00\x00\x00\x00\x00\xcc\x30\x00\x00\x00\x00\x00\xcc\x30\x00\x00\x00\x00\x00\xcf\x30\x00\x00\x00\x00\x00\xcf\x30\x00\x00\x00\x00\x00\xcf\x30\x00\x00\x00\x00\x00\xcf\x30\x00\x00\x00\x00\x00\xc0\x30\x00\x00\x00\x00\x00\xc3\x30\x00\x00\x00\x00\x00\xc3\x30\x00\x00\x00\x00\x00\xcc\x30\x00\x00\x00\x00\x00\xcc\x30\x00\x00\x00\x00\x00\xc0\x30\x00\x00\x00\x00\x00\xcf\x30\x00\x00\x00\x00\x00\xcf\x30\x00\x00\x00\x00\x00\xc0\x30\x00\x00\x00\x00\x00\xff\xf0\x00\x00\x00\x00\x00" },
++    { 0x23c, 52, 20, "\x00\x00\x00\x00\x00\x00\x00\x00\x0f\xff\xf0\x00\x00\x00\x00\xfc\x00\x3f\x00\x00\x00\x03\xc0\x00\x03\xc0\x00\x00\x0f\x00\x00\x00\xf0\x00\x00\x0c\x00\x00\x00\x30\x00\x00\x3c\x00\x00\x00\x3c\x00\x00\x30\x30\xfc\xfc\x0c\x00\x00\x30\xcc\xc0\xc0\x0c\x00\x00\x30\xcc\xf0\xf0\x0c\x00\x00\x30\xcc\xc0\xc0\x0c\x00\x00\x30\x30\xc0\xc0\x0c\x00\x00\x30\x00\x00\x00\x0c\x00\x00\x3c\x00\x00\x00\x3c\x00\x00\x0c\x00\x00\x00\x30\x00\x00\x0f\x00\x00\x00\xf0\x00\x00\x03\xc0\x00\x03\xc0\x00\x00\x00\xfc\x00\x3f\x00\x00\x00\x00\x0f\xff\xf0\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" },
++};
+diff --git a/core/filmcam_menu.h b/core/filmcam_menu.h
+new file mode 100644
+index 0000000..4e5771a
+--- /dev/null
++++ b/core/filmcam_menu.h
+@@ -0,0 +1,144 @@
++// Film names and icons in Canon's own menus, only while the camera is in record mode. Firmware 1.00a.
++// Nothing is written to the flash: Canon keeps the texts of the chosen language and the address of its icon list in RAM.
++#include "cache.h"
++#ifndef FILMCAM_ICONS
++#define FILMCAM_ICONS       1       // 1 = own pictures for My Colors as well
++#endif
++#if FILMCAM_ICONS
++#include "filmcam_icons.h"
++#endif
++
++#define CANON_TEXT_READY    (*(volatile int*)0xACD8)
++#define CANON_TEXT          (*(unsigned short * volatile *)0xACDC)  // offsets of the texts, then the texts
++#define CANON_ICONS         (*(volatile unsigned*)0xAD74)           // count, then { offset, width, height }
++#define CANON_ICONS_ROM     0xFFE20A30u
++#define CANON_ICONS_N       1842
++#define CANON_TEXT_FIRST    0x654                                   // offset of the first text
++
++// Canon text number, setting of My Colors (0 = none), name
++static const struct { unsigned short id; unsigned char color; const char *name, *german; } filmcam_texts[] = {
++    { 0x0FC,  1, "Kodak Ektar 100", 0 },
++    { 0x0FD,  2, "Kodak Portra 160", 0 },
++    { 0x0FF,  3, "B&W Film 400", "S/W-Film 400" },
++    { 0x0FE,  4, "Kodachrome 64", 0 },
++    { 0x10B,  5, "Fuji Velvia 100", 0 },
++    { 0x109,  6, "Kodak Portra 400", 0 },
++    { 0x10A,  7, "Kodak Gold 200", 0 },
++    { 0x105,  8, "Kodak UltraMax 400", 0 },
++    { 0x104,  9, "Fuji Superia 400", 0 },
++    { 0x103, 10, "Fuji Pro 400H", 0 },
++    { 0x108, 11, "Kodak Vision3 250D", 0 },
++    { 0x02D,  0, "Grain: Off", "Korn: Aus" },               // compression : superfine, fine, normal
++    { 0x02E,  0, "Grain: Normal", "Korn: Normal" },
++    { 0x02F,  0, "Grain: Strong", "Korn: Stark" },
++    { 0x039,  0, "Bloom: Off", "Bloom: Aus" },        // metering : evaluative, center, spot
++    { 0x038,  0, "Bloom: Normal", "Bloom: Normal" },
++    { 0x03A,  0, "Bloom: Strong", "Bloom: Stark" },
++};
++#define FILMCAM_TEXTS       ((int)(sizeof(filmcam_texts) / sizeof(filmcam_texts[0])))
++#define FILMCAM_TEXT_LANG   337                             // name of the language
++// The names borrow the room of messages about printers, which cannot appear while recording
++#define FILMCAM_ROOMS       2
++static const unsigned short filmcam_room_ids[FILMCAM_ROOMS][2] = { { 413, 428 }, { 400, 407 } };    // first and last text
++#define FILMCAM_ROOM_MAX    1024
++
++static unsigned short *filmcam_text_in = 0;                 // Canon's table that holds the film names, 0 = none
++static unsigned short filmcam_text_old[FILMCAM_TEXTS], filmcam_text_new[FILMCAM_TEXTS];
++static char filmcam_room[FILMCAM_ROOM_MAX];
++static int filmcam_room_at[FILMCAM_ROOMS], filmcam_room_len[FILMCAM_ROOMS];
++
++static void filmcam_text_put(unsigned short *t)
++{
++    int i, r, n, all = 0, german, at[FILMCAM_ROOMS], left[FILMCAM_ROOMS];
++    char *b = (char*)t;
++
++    if (t[0] != CANON_TEXT_FIRST || t[1] != CANON_TEXT_FIRST) return;
++    for (r = 0; r < FILMCAM_ROOMS; r++)
++    {
++        for (i = filmcam_room_ids[r][0]; i <= filmcam_room_ids[r][1]; i++)  // really one after the other?
++            if (t[i + 1] != t[i] + strlen(b + t[i]) + 1) return;
++        filmcam_room_at[r] = at[r] = t[filmcam_room_ids[r][0]];
++        filmcam_room_len[r] = left[r] = t[filmcam_room_ids[r][1] + 1] - at[r];
++        if (all + left[r] > FILMCAM_ROOM_MAX) return;
++        memcpy(filmcam_room + all, b + at[r], left[r]);
++        all += left[r];
++    }
++    german = strcmp(b + t[FILMCAM_TEXT_LANG], "Deutsch") == 0;
++    for (i = 0; i < FILMCAM_TEXTS; i++)
++    {
++        const char *name = german && filmcam_texts[i].german ? filmcam_texts[i].german : filmcam_texts[i].name;
++        filmcam_text_old[i] = filmcam_text_new[i] = t[filmcam_texts[i].id];
++        if (filmcam_texts[i].color && filmcam_film(filmcam_texts[i].color) < 0) continue;   // no such film on the card
++        n = strlen(name) + 1;
++        for (r = 0; r < FILMCAM_ROOMS && left[r] < n; r++) ;
++        if (r == FILMCAM_ROOMS) continue;                   // no room : Canon's name stays
++        strcpy(b + at[r], name);
++        filmcam_text_new[i] = at[r];
++        at[r] += n;
++        left[r] -= n;
++    }
++    for (i = 0; i < FILMCAM_TEXTS; i++) t[filmcam_texts[i].id] = filmcam_text_new[i];   // last: a whole name is there
++    filmcam_text_in = t;
++}
++
++static void filmcam_text_restore(void)
++{
++    int i, r, all = 0;
++    for (i = 0; i < FILMCAM_TEXTS; i++) filmcam_text_in[filmcam_texts[i].id] = filmcam_text_old[i];
++    for (r = 0; r < FILMCAM_ROOMS; r++)
++    {
++        memcpy((char*)filmcam_text_in + filmcam_room_at[r], filmcam_room + all, filmcam_room_len[r]);
++        all += filmcam_room_len[r];
++    }
++    filmcam_text_in = 0;
++}
++
++#if FILMCAM_ICONS
++// Same list as Canon's, but in RAM, with other pictures for My Colors
++static unsigned *filmcam_icon_list(void)
++{
++    const unsigned *rom = (const unsigned*)CANON_ICONS_ROM;
++    unsigned *l;
++    int i;
++
++    if (rom[0] != CANON_ICONS_N) return 0;
++    l = malloc(4 + CANON_ICONS_N * 8);
++    if (!l) return 0;
++    l[0] = rom[0];
++    for (i = 0; i < CANON_ICONS_N; i++)
++    {
++        l[1 + 2 * i] = rom[1 + 2 * i] + CANON_ICONS_ROM - (unsigned)l;      // Canon adds the address of the list
++        l[2 + 2 * i] = rom[2 + 2 * i];
++    }
++    for (i = 0; i < (int)(sizeof(filmcam_icons) / sizeof(filmcam_icons[0])); i++)
++        if (l[2 + 2 * filmcam_icons[i].id] == (filmcam_icons[i].w | (unsigned)filmcam_icons[i].h << 16))
++            l[1 + 2 * filmcam_icons[i].id] = (unsigned)filmcam_icons[i].bits - (unsigned)l;
++    dcache_clean_all();
++    return l;
++}
++#endif
++
++// Called regularly from spytask
++static void filmcam_menu(int rec)
++{
++    unsigned short *t = CANON_TEXT;
++
++    if (filmcam_text_in && (t != filmcam_text_in || t[filmcam_texts[0].id] != filmcam_text_new[0]
++                            || t[filmcam_texts[1].id] != filmcam_text_new[1]))
++        filmcam_text_in = 0;                                // Canon has loaded another language
++    if (CANON_TEXT_READY == 1 && t)
++    {
++        if (rec && !filmcam_text_in) filmcam_text_put(t);
++        if (!rec && filmcam_text_in) filmcam_text_restore();
++    }
++#if FILMCAM_ICONS
++    static unsigned *icons = 0;
++    static int icons_tried = 0;
++    if (rec && CANON_ICONS == CANON_ICONS_ROM)
++    {
++        if (!icons && !icons_tried) { icons_tried = 1; icons = filmcam_icon_list(); }
++        if (icons) CANON_ICONS = (unsigned)icons;
++    }
++    if (!rec && icons && CANON_ICONS == (unsigned)icons) CANON_ICONS = CANON_ICONS_ROM;
++#endif
++}
+diff --git a/core/gui.c b/core/gui.c
+index 85b8052..05814d5 100644
+--- a/core/gui.c
++++ b/core/gui.c
+@@ -701,7 +701,7 @@ static CMenuItem* create_module_menu(int mtype, char symbol)
+     char            *nm;
+ 
+     // Open directory & count # of modules matching mtype
+-    d = opendir("A/CHDK/MODULES");
++    d = opendir("A/CHDK/MODFILM");
+ 
+     if (d)
+     {
+@@ -723,7 +723,7 @@ static CMenuItem* create_module_menu(int mtype, char symbol)
+     memset(submenu, 0, (mcnt+2) * sizeof(CMenuItem));
+ 
+     // Re-open directory & create game menu
+-    d = opendir("A/CHDK/MODULES");
++    d = opendir("A/CHDK/MODFILM");
+ 
+     if (d)
+     {
+@@ -1337,6 +1337,40 @@ static CMenuItem curve_submenu_items[] = {
+ 
+ static CMenu curve_submenu = {0x85,LANG_MENU_CURVE_PARAM_TITLE, curve_submenu_items };
+ 
++/* FILM_MODULE */
++static const char* gui_film_film_enum(int change, __attribute__ ((unused))int arg)
++{
++    int n = libfilm->film_count();
++    if (n <= 0) return lang_str(LANG_MENU_FILM_NONE);
++    if (conf.film_index < 0 || conf.film_index >= n) conf.film_index = 0;
++    gui_enum_value_change(&conf.film_index, change, n);
++    return libfilm->film_name(conf.film_index);
++}
++
++static const char* gui_film_time_enum(__attribute__ ((unused))int change, __attribute__ ((unused))int arg)
++{
++    static char buf[16];
++    int ms = libfilm->film_last_ms();
++    if (ms < 0) return lang_str(LANG_MENU_FILM_ERROR);
++    sprintf(buf, "%d ms", ms);
++    return buf;
++}
++
++static const char* gui_film_grain_modes[] = { "Off", (char*)LANG_MENU_FILM_LIGHT, "Normal", (char*)LANG_MENU_FILM_STRONG };
++static const char* gui_film_vig_modes[] = { "Off", (char*)LANG_MENU_FILM_LIGHT, (char*)LANG_MENU_FILM_MEDIUM, (char*)LANG_MENU_FILM_STRONG };
++
++static CMenuItem film_submenu_items[] = {
++    MENU_ITEM   (0x5c,LANG_MENU_FILM_ENABLE,                  MENUITEM_BOOL,      &conf.film_enable,      0 ),
++    MENU_ITEM   (0x85,LANG_MENU_FILM_STOCK,                   MENUITEM_ENUM,      gui_film_film_enum,     &conf.film_index ),
++    MENU_ENUM2  (0x5f,LANG_MENU_FILM_GRAIN,                   &conf.film_grain,   gui_film_grain_modes ),
++    MENU_ENUM2  (0x5f,LANG_MENU_FILM_VIGNETTE,                &conf.film_vignette, gui_film_vig_modes ),
++    MENU_ITEM   (0x5f,LANG_MENU_FILM_TIME,                    MENUITEM_ENUM,      gui_film_time_enum,     0 ),
++    MENU_ITEM   (0x51,LANG_MENU_BACK,                      MENUITEM_UP,        0,                      0 ),
++    {0}
++};
++
++static CMenu film_submenu = {0x85,LANG_MENU_FILM_TITLE, film_submenu_items };
++
+ #endif
+ 
+ // Display & edit an int value as a decimal.
+@@ -1513,6 +1547,8 @@ static CMenuItem operation_submenu_items[] = {
+     MENU_ITEM   (0x2d,LANG_MENU_AUTOISO,                    MENUITEM_SUBMENU,       &autoiso_submenu,                   0 ),
+ #ifdef OPT_CURVES
+     MENU_ITEM   (0x85,LANG_MENU_CURVE_PARAM,                MENUITEM_SUBMENU,       &curve_submenu,                     0 ),
++    /* FILM_MODULE */
++    MENU_ITEM   (0x85,LANG_MENU_FILM_TITLE,              MENUITEM_SUBMENU,       &film_submenu,                      0 ),
+ #endif
+     MENU_ITEM   (0x5b,LANG_MENU_CLEAR_OVERRIDE_VALUES,      MENUITEM_BOOL,          &conf.clear_override,               0 ),
+     MENU_ITEM   (0x51,LANG_MENU_BACK,                       MENUITEM_UP,        0,                                  0 ),
+diff --git a/core/gui_lang.h b/core/gui_lang.h
+index 1b996ec..b0e2c08 100644
+--- a/core/gui_lang.h
++++ b/core/gui_lang.h
+@@ -816,7 +816,20 @@
+ #define LANG_MENU_RAW_EV_HISTO_ETTR_PCT         686
+ #define LANG_MENU_RAW_EV_HISTO_SAVE_FOR_IMG     687
+ 
+-#define GUI_LANG_ITEMS                          687
++/* FILM_MODULE */
++#define LANG_MENU_FILM_TITLE                    688
++#define LANG_MENU_FILM_ENABLE                   689
++#define LANG_MENU_FILM_STOCK                    690
++#define LANG_MENU_FILM_GRAIN                    691
++#define LANG_MENU_FILM_VIGNETTE                 692
++#define LANG_MENU_FILM_TIME                     693
++#define LANG_MENU_FILM_LIGHT                    694
++#define LANG_MENU_FILM_MEDIUM                   695
++#define LANG_MENU_FILM_STRONG                   696
++#define LANG_MENU_FILM_NONE                     697
++#define LANG_MENU_FILM_ERROR                    698
++
++#define GUI_LANG_ITEMS                          698
+ 
+ //-------------------------------------------------------------------
+ extern void gui_lang_init();
+diff --git a/core/gui_osd.c b/core/gui_osd.c
+index 124e356..d016cb5 100644
+--- a/core/gui_osd.c
++++ b/core/gui_osd.c
+@@ -1322,73 +1322,14 @@ void gui_draw_osd()
+     gui_draw_debug_vals_osd();
+ }
+ 
++#include "filmcam.c"
++
+ // GUI handler for normal shooting / playback modes
+-static void gui_default_draw(int force_redraw)
++static void gui_default_draw(__attribute__ ((unused))int force_redraw)
+ {
+-#if CAM_SWIVEL_SCREEN
+-    static int flashlight = 0;
+-
+-    if (conf.flashlight && (camera_info.state.mode&MODE_SCREEN_OPENED) && (camera_info.state.mode&MODE_SCREEN_ROTATED))
+-    {
+-        flashlight = 1;
+-        draw_rectangle(0, 0, camera_screen.width-1, camera_screen.height-1, MAKE_COLOR(COLOR_WHITE, COLOR_WHITE), RECT_BORDER0|DRAW_FILLED);
+-        return;
+-    }
+-    else if (flashlight)
+-    {
+-        flashlight = 0;
+-        gui_set_need_restore();
+-        return;
+-    }
+-#endif
+-
+-    if (half_disp_press) 
+-        return;
+-
+-    if (conf.zebra_draw && (canon_menu_active==(int)&canon_menu_active-4))
+-        if (libzebra->gui_osd_draw_zebra((conf.zebra_draw >= 1 && camera_info.state.is_shutter_half_press && camera_info.state.mode_photo)
+-            || (conf.zebra_draw == 2 && camera_info.state.mode_rec)
+-            || (conf.zebra_draw == 3)))
+-            return; // if zebra drawn, we're done
+-
+-    if ((conf.raw_ev_histo_enable & 2) && camera_info.state.mode_play && (canon_menu_active==(int)&canon_menu_active-4))
+-    {
+-        librawevhisto->draw(force_redraw);
+-    }
+-    else
+-    {
+-        librawevhisto->erase();
+-    }
+-
+-#if !CAM_SHOW_OSD_IN_SHOOT_MENU
+-    if (!(conf.show_osd && (canon_menu_active==(int)&canon_menu_active-4) && (canon_shoot_menu_active==0))) return;
+-#else
+-    if (!(conf.show_osd && (canon_menu_active==(int)&canon_menu_active-4) /*&& (canon_shoot_menu_active==0)*/ )) return;
+-#endif  
+-
+-    gui_draw_osd();
+-
+-#if CAM_DRAW_EXPOSITION
+-    if (camera_info.state.is_shutter_half_press && camera_info.state.mode_rec && camera_info.state.mode_shooting!=MODE_VIDEO_STD && camera_info.state.mode_shooting!=MODE_VIDEO_COMPACT)
+-    {
+-        extern char* shooting_get_tv_str();
+-        extern char* shooting_get_av_str();
+-
+-        strcpy(osd_buf,shooting_get_tv_str());
+-        strcat(osd_buf,"\"  F");
+-        strcat(osd_buf,shooting_get_av_str());
+-        draw_txt_string(22-strlen(osd_buf)/2, 14, osd_buf, user_color(conf.osd_color));
+-    }
+-#endif
+-
+-    if (force_redraw && camera_info.state.state_kbd_script_run)
+-        libscriptapi->refresh_display();
+-
+-    if (conf.console_show)
+-        console_draw(force_redraw);
++    filmcam_draw();
+ }
+ 
+-//-------------------------------------------------------------------
+ // GUI/KBD handlers - Canon modes (not in CHDK <ALT> mode, menu etc)
+ gui_handler defaultGuiHandler = { GUI_MODE_NONE, gui_default_draw, gui_std_kbd_process, 0, 0, 0 };
+ //-------------------------------------------------------------------
+diff --git a/core/kbd_process.c b/core/kbd_process.c
+index 0746231..ddede3e 100644
+--- a/core/kbd_process.c
++++ b/core/kbd_process.c
+@@ -139,6 +139,8 @@ long kbd_process()
+     extern void shooting_update_state(void);
+     shooting_update_state();
+ 
++    return 0;       // FilmCam: no ALT mode, all keys belong to Canon
++
+ 	// Alternative keyboard mode stated/exited by pressing print key.
+ 	// While running Alt. mode shoot key will start a script execution.
+ 
+diff --git a/core/main.c b/core/main.c
+index f9cda53..996cab9 100644
+--- a/core/main.c
++++ b/core/main.c
+@@ -172,24 +172,13 @@ void core_spytask()
+     static char *chdk_dirs[] =
+     {
+         "A/CHDK",
+-        "A/CHDK/FONTS",
+-        "A/CHDK/SYMBOLS",
+-        "A/CHDK/SCRIPTS",
+-        "A/CHDK/LANG",
+-        "A/CHDK/BOOKS",
+-        "A/CHDK/MODULES",
+-        "A/CHDK/MODULES/CFG",
+-        "A/CHDK/GRIDS",
+-        "A/CHDK/CURVES",
+-        "A/CHDK/DATA",
+         "A/CHDK/LOGS",
+-        "A/CHDK/EDGE",
+         "A/DCIM",
+     };
+     for (i = 0; i < (int)(sizeof(chdk_dirs) / sizeof(char*)); i++)
+         mkdir_if_not_exist(chdk_dirs[i]);
+ 
+-    int no_modules_flag = stat("A/CHDK/MODULES/FSELECT.FLT",0) ? 1 : 0 ;
++    int no_modules_flag = stat("A/CHDK/MODFILM/FILM.FLT",0) ? 1 : 0 ;
+ 
+     // Calculate the value of get_tick_count() when the clock ticks over to the next second
+     // Used to calculate the SubSecondTime value when saving DNG files.
+@@ -298,7 +287,11 @@ void core_spytask()
+ 
+         if (raw_data_available)
+         {
++            extern void filmcam_raw_begin(void);
++            filmcam_raw_begin();
+             raw_process();
++            extern void filmcam_raw_done(void);
++            filmcam_raw_done();
+             extern void hook_raw_save_complete();
+             hook_raw_save_complete();
+             raw_data_available = 0;
+@@ -375,6 +368,9 @@ void core_spytask()
+             draw_txt_string(1, i++, osd_buf, user_color(conf.osd_color));
+         }
+ 
++        extern void filmcam_idle(void);
++        filmcam_idle();
++
+         // Process async module unload requests
+         module_tick_unloader();
+ 
+diff --git a/core/modules.c b/core/modules.c
+index 074039a..239f95f 100644
+--- a/core/modules.c
++++ b/core/modules.c
+@@ -471,6 +471,80 @@ libcurves_sym default_libcurves =
+ // Library pointer
+ libcurves_sym* libcurves = &default_libcurves;
+ 
++/* FILM_MODULE */
++/************* DYNAMIC LIBRARY FILM ******/
++
++#define MODULE_NAME_FILM "film.flt"
++
++extern libfilm_sym default_libfilm;
++
++module_handler_t h_film =
++{
++    (base_interface_t**)&libfilm,
++    &default_libfilm.base,
++    FILM_VERSION,
++    MODULE_NAME_FILM
++};
++
++static int module_film_load()
++{
++    if (camera_sensor.bits_per_pixel == 10 || camera_sensor.bits_per_pixel == 12
++        || camera_sensor.bits_per_pixel == 14)
++        return module_load(&h_film);
++    return 0;
++}
++
++static void default_film_apply()
++{
++    if (conf.film_enable && module_film_load())
++        libfilm->film_apply();
++}
++static int default_film_count()
++{
++    if (module_film_load())
++        return libfilm->film_count();
++    return 0;
++}
++static const char* default_film_name(int idx)
++{
++    if (module_film_load())
++        return libfilm->film_name(idx);
++    return "?";
++}
++static int default_film_last_ms()
++{
++    return 0;
++}
++
++static int default_film_begin()
++{
++    if (module_film_load())
++        return libfilm->film_begin();
++    return 0;
++}
++static int default_film_rows(__attribute__ ((unused))char *end) { return 0; }
++static int default_film_find(const char *name)
++{
++    if (module_film_load())
++        return libfilm->film_find(name);
++    return -1;
++}
++
++libfilm_sym default_libfilm =
++{
++    { 0,0,0,0,0 },
++    default_film_apply,
++    default_film_count,
++    default_film_name,
++    default_film_last_ms,
++    default_film_begin,
++    default_film_rows,
++    default_film_find,
++    default_film_last_ms
++};
++
++libfilm_sym* libfilm = &default_libfilm;
++
+ /************* DYNAMIC LIBRARY GRIDS ******/
+ 
+ #define MODULE_NAME_GRIDS "grids.flt"
+diff --git a/core/modules.h b/core/modules.h
+index b2e8a1c..6ce69cc 100644
+--- a/core/modules.h
++++ b/core/modules.h
+@@ -25,6 +25,9 @@
+ //--------------------------
+ #include "curves.h"
+ 
++/* FILM_MODULE */
++#include "film.h"
++
+ // MODULE "MOTION DETECT"
+ //--------------------------
+ #include "motion_detector.h"
+diff --git a/core/raw.c b/core/raw.c
+index 38f94ed..cb680f4 100644
+--- a/core/raw.c
++++ b/core/raw.c
+@@ -239,6 +239,9 @@ void raw_process(void)
+                 close(fd);
+             }
+         }
++        /* FILM_MODULE */
++        if (conf.film_enable)
++            libfilm->film_apply();
+ #ifdef OPT_CURVES
+         if (conf.curve_enable)
+             libcurves->curve_apply();
+@@ -274,10 +277,15 @@ void raw_process(void)
+ 
+         if (conf.save_raw && is_raw_enabled())
+         {
++            if (conf.film_enable)
++                libfilm->film_begin();
+             raw_savefile(rawadr,altrawadr);
+         }
+     }
+ 
++    /* FILM_MODULE */
++    if (conf.film_enable)
++        libfilm->film_apply();
+ #ifdef OPT_CURVES
+     if (conf.curve_enable)
+         libcurves->curve_apply();
+diff --git a/include/conf.h b/include/conf.h
+index 13caea7..7260ea3 100644
+--- a/include/conf.h
++++ b/include/conf.h
+@@ -480,6 +480,13 @@ typedef struct
+     int raw_ev_histo_ettr_pct;
+     int raw_ev_histo_save_for_image;
+ 
++    /* FILM_MODULE */
++    int film_enable;
++    int film_index;
++    int film_grain;
++    int film_vignette;
++    int film_bloom;                         // 0 off, 1 normal, 2 strong (FilmCam)
++
+ } Conf;
+ 
+ extern Conf conf;
+diff --git a/modules/Makefile b/modules/Makefile
+index fe9dcd7..4f34154 100644
+--- a/modules/Makefile
++++ b/modules/Makefile
+@@ -15,7 +15,7 @@ FLTS=$Ofselect.flt $Oedgeovr.flt $Ocurves.flt $Ompopup.flt $Opalette.flt $Ogrids
+      $Otxtread.flt $Omemview.flt $Omodinsp.flt $Otetris.flt $Osnake.flt $Osudoku.flt $O_tbox.flt $O_osd_le.flt \
+      $Oexmemins.flt $Ofshelter.flt $Ofwcrc.flt \
+      $O_hexbox.flt $Oubasic.flt $Olua.flt $Ocpuinfo.flt $Ouseredit.flt $Oeyefi.flt $Ohisto.flt $Oshothist.flt \
+-     $Oscrdump.flt $O_confmig.flt $Orawevhst.flt
++     $Oscrdump.flt $O_confmig.flt $Orawevhst.flt $Ofilm.flt
+ 
+ # Include optional rules for user defined modules
+ # Can be used to add additional modules to FLTS and add the rules to build them
+@@ -38,6 +38,11 @@ $O%.o: games/%.c
+ 	@echo $< '->' $@
+ 	$(CC) $(CFLAGS) -nostdinc -c -o $@ $<
+ 
++# FILM_FAST
++$Ofilm.o: film.c film_core.h
++	@echo $< '->' $@
++	$(CC) $(CFLAGS) -marm -O2 -fschedule-insns2 -fsched-pressure -frename-registers -nostdinc -c -o $@ $<
++
+ $Onothumb.o: nothumb.c
+ 	@echo $< '->' $@
+ 	$(CC) $(CFLAGS) -marm -nostdinc -c -o $@ $<
+@@ -59,6 +64,7 @@ $Ozebra.flt: $Ozebra.o
+ $Ohisto.flt: $Ohistogram.o
+ $Oshothist.flt: $Oshot_histogram.o
+ $Ocurves.flt: $Ocurves.o
++$Ofilm.flt: $Ofilm.o
+ $Omdetect.flt: $Omotion_detector.o
+ $Ogrids.flt: $Ogui_grid.o
+ $Omodinsp.flt: $Omodule_inspector.o
+diff --git a/modules/dng.c b/modules/dng.c
+index 4106faf..d2d4484 100644
+--- a/modules/dng.c
++++ b/modules/dng.c
+@@ -21,6 +21,10 @@
+ 
+ #include "dng.h"
+ #include "module_def.h"
++#include "film.h"
++
++extern void filmcam_progress(int what, int done);
++#define FILMCAM_WRITE_CHUNK (1024*1024)     // short writes: the film follows closely behind
+ 
+ // Set to 1 when module loaded and active
+ static int running = 0;
+@@ -1233,7 +1237,8 @@ void reverse_bytes_task() {
+         // usually plenty of time to reverse, but in configurations with
+         // slow camera + small sensor + fast card + single buffer
+         // may cause some avoidable overhead
+-        msleep(10);
++        // FilmCam: the film waits for this, so only every 4th chunk
++        if ((((rb_state.reversed - rb_state.dst) / DNG_REV_CHUNK_SIZE) & 3) == 0) msleep(10);
+     }
+     rb_state.stage = RB_STAGE_DEREVERSING;
+     // if only a single raw buffer exists, restore the original byte order for
+@@ -1246,6 +1251,12 @@ void reverse_bytes_task() {
+                 msleep(10);
+                 continue;
+             }
++            // this part is on the card, the CPU is idle while the rest is written
++            // the film restores the byte order in passing
++            if (conf.film_enable && libfilm->film_rows(src + chunk_size)) {
++                src += chunk_size;
++                continue;
++            }
+             reverse_bytes_order2(src, src, chunk_size);
+             src += chunk_size;
+         }
+@@ -1298,7 +1309,7 @@ int write_dng(char* rawadr, char* altrawadr)
+ 
+     // task is created with lower priority than spytask (0x19) 
+     // to improve chance of spytask getting control when write completes
+-    CreateTask("RevBytes",0x1A,0x400,reverse_bytes_task);
++    CreateTask("RevBytes",0x1A,0x1000,reverse_bytes_task);
+ 
+     fd = raw_createfile();
+     if(fd < 0) {
+@@ -1328,12 +1339,15 @@ int write_dng(char* rawadr, char* altrawadr)
+                 size = DNG_END_CHUNK_SIZE;
+             }
+         }
++        if (size > FILMCAM_WRITE_CHUNK)
++            size = FILMCAM_WRITE_CHUNK;
+         // ensure reversed data is cleaned out to uncached before attempting write
+         if(conf.raw_cache) {
+             dcache_clean_all();
+         }
+         write(fd,ADR_TO_UNCACHED(rb_state.written),size);
+         rb_state.written += size;
++        filmcam_progress(1, (rb_state.written - rb_state.dst) / (camera_sensor.raw_size / 256));
+     }
+ 
+     raw_closefile(fd);
+diff --git a/modules/film.c b/modules/film.c
+new file mode 100644
+index 0000000..ed5b81c
+--- /dev/null
++++ b/modules/film.c
+@@ -0,0 +1,359 @@
++/*
++ * Module CHDK "Film" : simulation de pellicule (Kodak, Fuji...) dans l'appareil.
++ *
++ * Applique un profil de pellicule (fichiers .FLM du dossier A/CHDK/FILMS) au RAW (10, 12 ou 14 bits),
++ * juste avant que l'appareil fabrique le JPEG (meme crochet que les courbes CHDK).
++ * Seuls les profils generes pour ce modele (meme nom de plateforme CHDK) sont proposes.
++ * Le calcul lui-meme est dans film_core.h (verifie bit pour bit contre filmlab).
++ */
++#include "camera_info.h"
++#include "conf.h"
++#include "raw.h"
++#include "dirent.h"
++#include "clock.h"
++#include "cache.h"
++
++#include "film.h"
++#include "module_def.h"
++extern void filmcam_progress(int what, int done);
++#define FILM_PROGRESS(done) filmcam_progress(2, done)
++#include "film_core.h"
++
++#define MAX_FILMS 16
++
++static char film_files[MAX_FILMS][16];
++static char film_names[MAX_FILMS][32];
++static int  film_n = -1;            // -1 = repertoire pas encore lu
++
++static unsigned char *prof_buf = 0;
++static film_profile   prof;
++static int            prof_idx = -1;
++static int            last_ms = 0;
++
++static int has_flm_ext(const char *s)
++{
++    int l = strlen(s);
++    if (l < 5) return 0;
++    s += l - 4;
++    return s[0] == '.' && (s[1] == 'F' || s[1] == 'f') && (s[2] == 'L' || s[2] == 'l') && (s[3] == 'M' || s[3] == 'm');
++}
++
++static void film_scan()
++{
++    DIR *d;
++    struct dirent *de;
++    char path[64];
++    unsigned char head[FILM_HEADER];
++
++    film_n = 0;
++    d = opendir(FILM_DIR);
++    if (!d) return;
++    while ((de = readdir(d)) != 0 && film_n < MAX_FILMS)
++    {
++        FILE *f;
++        int i, ok = 0;
++        if (de->d_name[0] == '.' || !has_flm_ext(de->d_name) || strlen(de->d_name) >= 16) continue;
++        sprintf(path, "%s/%s", FILM_DIR, de->d_name);
++        f = fopen(path, "rb");
++        if (!f) continue;
++        if (fread(head, 1, FILM_HEADER, f) == FILM_HEADER && film_header_n(head)
++            && film_header_bpp(head) == camera_sensor.bits_per_pixel)
++        {
++            head[FILM_HEADER - 1] = 0;
++            ok = strcmp((char *)head + 48, camera_info.platform) == 0;
++        }
++        fclose(f);
++        if (!ok) continue;
++        head[39] = 0;
++        // insertion triee par nom de fichier
++        for (i = film_n; i > 0 && strcmp(film_files[i - 1], de->d_name) > 0; i--)
++        {
++            strcpy(film_files[i], film_files[i - 1]);
++            strcpy(film_names[i], film_names[i - 1]);
++        }
++        strcpy(film_files[i], de->d_name);
++        strncpy(film_names[i], (char *)head + 8, 31);
++        film_names[i][31] = 0;
++        film_n++;
++    }
++    closedir(d);
++}
++
++static void film_free()
++{
++    if (prof_buf) free(prof_buf);
++    prof_buf = 0;
++    prof_idx = -1;
++}
++
++static int film_load(int idx)
++{
++    char path[64];
++    unsigned char head[FILM_HEADER];
++    FILE *f;
++    int n, size;
++
++    if (prof_buf && prof_idx == idx) return 1;
++    film_free();
++    if (film_n < 0) film_scan();
++    if (idx < 0 || idx >= film_n) return 0;
++
++    sprintf(path, "%s/%s", FILM_DIR, film_files[idx]);
++    f = fopen(path, "rb");
++    if (!f) return 0;
++    if (fread(head, 1, FILM_HEADER, f) != FILM_HEADER || (n = film_header_n(head)) == 0) { fclose(f); return 0; }
++    fclose(f);
++
++    size = film_profile_size(n);
++    prof_buf = malloc(size);
++    if (!prof_buf) return 0;
++    f = fopen(path, "rb");
++    if (!f || fread(prof_buf, 1, size, f) != (unsigned)size || !film_parse(prof_buf, size, &prof))
++    {
++        if (f) fclose(f);
++        film_free();
++        return 0;
++    }
++    fclose(f);
++    prof_idx = idx;
++    return 1;
++}
++
++//-------------------------------------------------------------------
++
++// The work is split in rows so that it can run while the RAW is still being written to the card:
++// film_begin (loads files, spytask only), film_rows (any task), film_apply (whatever is left).
++static film_fast fast;
++static unsigned short *bloom_map = 0;                   // no memory for it = no bloom
++static unsigned short bloom_line[BLOOM_LINE + 48];
++static int bloom_on = 0;
++static int fast_idx = -1;           // film the tone curves were made for
++static int row_next = -1;           // next group of 4 lines, -1 = not started
++static int cfa[4];
++static int slow_path = 0;
++
++int film_begin()
++{
++    int c;
++    static const int wb[3] = { 409, 256, 459 };         // IXUS 85, daylight (from its colour matrix)
++
++    row_next = -1;
++    last_ms = 0;
++    if (!film_load(conf.film_index)) { last_ms = -1; return 0; }
++    // position de R, G1, G2, B dans le carre 2x2 (x + 2*y)
++    for (c = 0; c < 4; c++)
++        cfa[c] = camera_sensor.cfa_offsets[c][0] + 2 * camera_sensor.cfa_offsets[c][1];
++    if (conf.film_vignette || !film_fast_ok(camera_sensor.bits_per_pixel, camera_sensor.raw_rowpix,
++                                            camera_sensor.raw_rows, camera_sensor.white_level, cfa)) return 0;
++    if (!fast.noise)
++    {
++        fast.noise = malloc(FILM_NOISE_N * 3 * 2);
++        if (!fast.noise) return 0;
++        film_fast_noise(&fast);
++    }
++    if (!fast.tone[0])
++    {
++        fast.tone[0] = malloc(FILM_TONE_N * 2 * 4);
++        if (!fast.tone[0]) return 0;
++        fast.tone[1] = fast.tone[0] + FILM_TONE_N;
++        fast.tone[2] = fast.tone[1] + FILM_TONE_N;
++        fast.shape = fast.tone[2] + FILM_TONE_N;
++        fast_idx = -1;
++    }
++    if (fast_idx != prof_idx)
++    {
++        film_fast_tone(&fast, &prof, prof.black, wb);
++        fast_idx = prof_idx;
++    }
++    // the RAW is still untouched here
++    bloom_on = 0;
++    if (conf.film_bloom && !bloom_map) bloom_map = malloc(BLOOM_N * 2);
++    if (conf.film_bloom && bloom_map && camera_sensor.raw_rowpix <= 64 * (BLOOM_W - 2) + 32 && camera_sensor.raw_rows <= 64 * (BLOOM_H - 2) + 32)
++    {
++        unsigned short *tmp = malloc(2 * BLOOM_N * 2);
++        if (tmp)
++        {
++            film_bloom_map((unsigned char *)get_raw_image_addr(), camera_sensor.raw_rowlen, camera_sensor.raw_rowpix,
++                           camera_sensor.raw_rows, prof.black, wb, tmp, bloom_map, conf.film_bloom);
++            free(tmp);
++            bloom_on = 1;
++        }
++    }
++    if (!bloom_on) memset(bloom_line, 0, sizeof(bloom_line));
++    row_next = 0;
++    return 1;
++}
++
++// All complete rows below address "end". The RAW comes in the byte order of the DNG and is left in that of
++// the camera. 0 = not possible, the caller has to restore the byte order
++int film_rows(char *end)
++{
++    char *raw = get_raw_image_addr();
++    const int len = camera_sensor.raw_rowlen, rows = camera_sensor.raw_rows / 4;
++    int t0;
++
++    if (row_next < 0) return 0;
++    t0 = get_tick_count();
++    while (row_next < rows && raw + (4 * row_next + 4) * len <= end)
++    {
++        unsigned char *r = (unsigned char *)raw + 4 * row_next * len;
++        const unsigned seed = row_next * 0x9E3779B9u;
++        const int grain = conf.film_grain & 3;
++        // IXUS 85: the sensor's masked border is 6 pixels left, 30 right, 12 lines at the top
++        const int x0 = row_next < 3 ? camera_sensor.raw_rowpix : 8, x1 = camera_sensor.raw_rowpix - 32;
++        int k;
++        if (row_next >= 3) film_bad_fill(r, len, x0, x1);
++        for (k = 0; k < 4; k++)
++        {
++            film_swap(r + k * len, x0 / 2 * 3);
++            if (row_next >= 3) film_swap(r + k * len + x1 / 2 * 3, 48);
++        }
++        film_lines4(r, len, 0, x0, prof.black, &prof, &fast, grain, seed);
++        if (row_next >= 3)
++        {
++            if (bloom_on) film_bloom_line(bloom_map, 4 * row_next, camera_sensor.raw_rowpix, bloom_line);
++            film_lines4_fast(r, len, x0, x1, &prof, &fast, grain, row_next, bloom_line);
++            film_lines4(r, len, x1, camera_sensor.raw_rowpix, prof.black, &prof, &fast, grain, seed);
++            film_bad_mark();
++        }
++        row_next++;
++        if ((row_next & 7) == 0 || row_next == rows) filmcam_progress(2, row_next * 256 / rows);
++    }
++    last_ms += get_tick_count() - t0;
++    return 1;
++}
++
++void film_apply()
++{
++    int t0, *vcol = 0;
++
++    if (!conf.film_enable) return;
++    if (row_next < 0) film_begin();
++    if (last_ms < 0) return;
++    slow_path = row_next < 0;
++    if (row_next >= 0)
++    {
++        if (row_next < camera_sensor.raw_rows / 4)      // no DNG was written: the RAW is still in camera order
++        {
++            char *a = get_raw_image_addr() + 4 * row_next * camera_sensor.raw_rowlen;
++            char *e = get_raw_image_addr() + camera_sensor.raw_rowlen * camera_sensor.raw_rows;
++            film_swap((unsigned char *)a, e - a);
++            film_rows(e);
++        }
++        row_next = -1;
++        dcache_clean_all();         // Canon reads the RAW uncached
++        return;
++    }
++    // slow general path
++    if (camera_sensor.bits_per_pixel != 10 && camera_sensor.bits_per_pixel != 12
++        && camera_sensor.bits_per_pixel != 14) return;
++    if (conf.film_vignette)
++    {
++        vcol = malloc(sizeof(int) * (camera_sensor.raw_rowpix / 2));
++        if (!vcol) { last_ms = -1; return; }
++    }
++    t0 = get_tick_count();
++    film_process((unsigned char *)get_raw_image_addr(), camera_sensor.raw_rowlen,
++                 camera_sensor.raw_rows, camera_sensor.raw_rowpix, camera_sensor.bits_per_pixel,
++                 camera_sensor.black_level, camera_sensor.white_level, cfa,
++                 &prof, conf.film_grain & 3, conf.film_vignette & 3, (unsigned)t0, vcol);
++    last_ms = get_tick_count() - t0;
++    if (vcol) free(vcol);
++    dcache_clean_all();
++}
++
++// Index of the profile file "name".FLM, -1 = not on the card
++int film_find(const char *name)
++{
++    int i, l = strlen(name);
++    if (film_n < 0) film_scan();
++    for (i = 0; i < film_n; i++)
++        if (strncmp(film_files[i], name, l) == 0 && film_files[i][l] == '.') return i;
++    return -1;
++}
++
++int film_count()
++{
++    if (film_n < 0) film_scan();
++    return film_n;
++}
++
++const char* film_name(int idx)
++{
++    if (film_n < 0) film_scan();
++    if (idx < 0 || idx >= film_n) return "?";
++    return film_names[idx];
++}
++
++int film_last_ms()
++{
++    return last_ms;
++}
++
++int film_was_slow()
++{
++    return slow_path + (bloom_on || !conf.film_bloom ? 0 : 2);
++}
++
++/***************** BEGIN OF AUXILARY PART *********************
++ATTENTION: DO NOT REMOVE OR CHANGE SIGNATURES IN THIS SECTION
++**************************************************************/
++
++int _module_unloader()
++{
++    film_free();
++    if (fast.tone[0]) free(fast.tone[0]);
++    if (fast.noise) free(fast.noise);
++    fast.tone[0] = 0;
++    fast.noise = 0;
++    if (bloom_map) free(bloom_map);
++    bloom_map = 0;
++    return 0;
++}
++
++int _module_can_unload()
++{
++    return conf.film_enable == 0;
++}
++
++/******************** Module Information structure ******************/
++
++libfilm_sym _libfilm =
++{
++    {
++         0, _module_unloader, _module_can_unload, 0, 0
++    },
++
++    film_apply,
++    film_count,
++    film_name,
++    film_last_ms,
++    film_begin,
++    film_rows,
++    film_find,
++    film_was_slow
++};
++
++ModuleInfo _module_info =
++{
++    MODULEINFO_V1_MAGICNUM,
++    sizeof(ModuleInfo),
++    FILM_VERSION,               // Module version
++
++    ANY_CHDK_BRANCH, 0, OPT_ARCHITECTURE,  // Requirements of CHDK version
++    ANY_PLATFORM_ALLOWED,       // Specify platform dependency
++
++    (int32_t)"Film simulation (dll)",
++    MTYPE_EXTENSION,            // Simulation de pellicule sur le RAW
++
++    &_libfilm.base,
++
++    CONF_VERSION,               // CONF version
++    ANY_VERSION,                // CAM SCREEN version
++    CAM_SENSOR_VERSION,         // CAM SENSOR version
++    ANY_VERSION,                // CAM INFO version
++
++    0,
++};
++
++/*************** END OF AUXILARY PART *******************/
+diff --git a/modules/film.h b/modules/film.h
+new file mode 100644
+index 0000000..d4f08b3
+--- /dev/null
++++ b/modules/film.h
+@@ -0,0 +1,27 @@
++#ifndef FILM_H
++#define FILM_H
++
++#include "flt.h"
++
++#define FILM_DIR "A/CHDK/FILMS"
++
++// Update version if changes are made to the module interface
++#define FILM_VERSION            {4,0}
++
++typedef struct
++{
++    base_interface_t    base;
++
++    void        (*film_apply)();            // applique la pellicule au RAW (crochet raw.c)
++    int         (*film_count)();            // nombre de profils dans A/CHDK/FILMS
++    const char* (*film_name)(int idx);      // nom affiche du profil idx
++    int         (*film_last_ms)();          // duree du dernier calcul (ms), -1 = erreur
++    int         (*film_begin)();            // prepares a shot, 1 = film_rows can be used
++    int         (*film_rows)(char *end);    // restores the byte order and applies the film to all RAW rows below this address
++    int         (*film_find)(const char *name);     // index of a profile by file name, -1 = missing
++    int         (*film_was_slow)();         // +1 = no memory for the fast calculation, +2 = none for the bloom
++} libfilm_sym;
++
++extern libfilm_sym* libfilm;
++
++#endif
+diff --git a/modules/film_core.h b/modules/film_core.h
+new file mode 100644
+index 0000000..e977b07
+--- /dev/null
++++ b/modules/film_core.h
+@@ -0,0 +1,943 @@
++/*
++ * film_core.h - simulation de pellicule sur le RAW (CHDK, compacts Canon)
++ *
++ * Code pur (aucun appel systeme) : compile a l'identique dans le module CHDK et
++ * dans le programme de test sur PC. Les calculs sont entiers et reproduisent
++ * exactement filmlab/rawprofile.py (process_quads).
++ *
++ * RAW 10, 12 ou 14 bits, empaquete comme dans CHDK (get_raw_pixel / set_raw_pixel),
++ * capteur RGGB, GRBG, GBRG ou BGGR (positions donnees par camera_sensor.cfa_offsets).
++ *
++ * Par carre 2x2 (R, G1, G2, B) :
++ *   noir retire -> vignettage -> shaper (racine) -> table 3D tetraedrique
++ *   -> grain -> reecriture (G1/G2 gardent leur ecart = detail).
++ *
++ * Profils : fichiers FRW2 generes par filmlab/tools/make_film_profiles.py, propres a
++ * chaque modele (donnees spektrafilm, CC BY-SA 4.0).
++ */
++#ifndef FILM_CORE_H
++#define FILM_CORE_H
++
++/* Les fonctions de la boucle sont forcees en ligne : CHDK compile les modules avec
++ * -fno-inline, ce qui ferait un appel de fonction par pixel. */
++#define FILM_INLINE static inline __attribute__((always_inline))
++
++#define FILM_GRAIN_BINS 256
++#define FILM_HEADER     72
++#define FILM_SHAPER_N   1025
++
++typedef struct {
++    const char           *name;
++    const char           *platform;
++    int                   n, bpp, black, white;
++    const unsigned short *shaper;   /* 1025 : coordonnee Q8 */
++    const unsigned short *lut;      /* n^3 x 3 : sortie en 2^(bpp-10)/16 de niveau RAW */
++    const unsigned short *grain;    /* 3 x 256 : amplitude du grain */
++} film_profile;
++
++static int film_profile_size(int n)
++{
++    return FILM_HEADER + FILM_SHAPER_N * 2 + n * n * n * 3 * 2 + 3 * FILM_GRAIN_BINS * 2;
++}
++
++static int film_u16(const unsigned char *b, int o)
++{
++    return b[o] | (b[o + 1] << 8);
++}
++
++/* Lit l'en-tete (FILM_HEADER octets). Retourne n, ou 0 si ce n'est pas un profil. */
++static int film_header_n(const unsigned char *b)
++{
++    int ver, n, bpp;
++    if (b[0] != 'F' || b[1] != 'R' || b[2] != 'W' || b[3] != '2') return 0;
++    ver = film_u16(b, 4);
++    n   = film_u16(b, 6);
++    bpp = film_u16(b, 40);
++    if (ver != 2 || n < 2 || n > 33) return 0;
++    if (bpp != 10 && bpp != 12 && bpp != 14) return 0;
++    return n;
++}
++
++static int film_header_bpp(const unsigned char *b)      { return film_u16(b, 40); }
++
++/* buf : fichier complet en memoire (aligne sur 2 octets). 1 = ok. Termine les chaines. */
++static int film_parse(unsigned char *buf, int len, film_profile *p)
++{
++    int n;
++    if (len < FILM_HEADER) return 0;
++    n = film_header_n(buf);
++    if (!n || len < film_profile_size(n)) return 0;
++    buf[39] = 0;
++    buf[71] = 0;
++    p->name     = (const char *)buf + 8;
++    p->platform = (const char *)buf + 48;
++    p->n        = n;
++    p->bpp      = film_u16(buf, 40);
++    p->black    = film_u16(buf, 42);
++    p->white    = film_u16(buf, 44);
++    p->shaper   = (const unsigned short *)(buf + FILM_HEADER);
++    p->lut      = p->shaper + FILM_SHAPER_N;
++    p->grain    = p->lut + n * n * n * 3;
++    return 1;
++}
++
++FILM_INLINE unsigned film_xs32(unsigned s)
++{
++    s ^= s << 13;
++    s ^= s >> 17;
++    s ^= s << 5;
++    return s;
++}
++
++/* gain Q12 du vignettage pour la position i sur n ; k = force (Q12) */
++static int film_vig_gain(int i, int n, int k)
++{
++    int d;
++    if (n < 2) return 4096;
++    d = ((2 * i - (n - 1)) * 4096) / (n - 1);
++    return 4096 - ((k * ((d * d) >> 12)) >> 12);
++}
++
++static const int film_vig_k[4] = { 0, 1200, 2000, 2800 };
++
++/* coordonnee Q8 -> indice de case et fraction 0..256 */
++#define FILM_SPLIT(c, i, f)              \
++    do {                                 \
++        i = (c) >> 8; f = (c) & 255;     \
++        if (i >= n - 1) { i = n - 2; f = 256; } \
++    } while (0)
++
++FILM_INLINE void film_tetra(const film_profile *p, int cr, int cg, int cb, int *o)
++{
++    const int n = p->n;
++    const int sr = n * n * 3, sg = n * 3, sb = 3;
++    int ir, fr, ig, fg, ib, fb, a1, a2, f1, f2, f3, c;
++    const unsigned short *b0, *b1, *b2, *b3;
++
++    FILM_SPLIT(cr, ir, fr);
++    FILM_SPLIT(cg, ig, fg);
++    FILM_SPLIT(cb, ib, fb);
++
++    if (fr >= fg && fg >= fb)      { a1 = sr; a2 = sr + sg; f1 = fr; f2 = fg; f3 = fb; }
++    else if (fr >= fb && fb > fg)  { a1 = sr; a2 = sr + sb; f1 = fr; f2 = fb; f3 = fg; }
++    else if (fb > fr && fr >= fg)  { a1 = sb; a2 = sb + sr; f1 = fb; f2 = fr; f3 = fg; }
++    else if (fg > fr && fr >= fb)  { a1 = sg; a2 = sg + sr; f1 = fg; f2 = fr; f3 = fb; }
++    else if (fg >= fb && fb > fr)  { a1 = sg; a2 = sg + sb; f1 = fg; f2 = fb; f3 = fr; }
++    else                           { a1 = sb; a2 = sb + sg; f1 = fb; f2 = fg; f3 = fr; }
++
++    b0 = p->lut + ir * sr + ig * sg + ib * sb;
++    b1 = b0 + a1;
++    b2 = b0 + a2;
++    b3 = b0 + sr + sg + sb;
++    for (c = 0; c < 3; c++) {
++        int p0 = b0[c], p1 = b1[c], p2 = b2[c], p3 = b3[c];
++        o[c] = (p0 * 256 + (p1 - p0) * f1 + (p2 - p1) * f2 + (p3 - p2) * f3) >> 8;
++    }
++}
++
++/* shaper interpole : valeur RAW (noir retire) -> coordonnee Q8 */
++FILM_INLINE int film_shape(const unsigned short *sh, int v, int s)
++{
++    int i = v >> s, f, i1;
++    if (s == 0) return sh[i];
++    f = v & ((1 << s) - 1);
++    i1 = i + 1 < FILM_SHAPER_N ? i + 1 : FILM_SHAPER_N - 1;
++    return sh[i] + (((sh[i1] - sh[i]) * f) >> s);
++}
++
++/* ---- empaquetage CHDK : 10 bits (8 px / 10 o), 12 bits (4 px / 6 o), 14 bits (8 px / 14 o) */
++FILM_INLINE void film_unpack(const unsigned char *a, int *p, int bpp)
++{
++    if (bpp == 10) {
++        p[0] = (a[1] << 2) | (a[0] >> 6);
++        p[1] = ((a[0] & 0x3f) << 4) | (a[3] >> 4);
++        p[2] = ((a[3] & 0x0f) << 6) | (a[2] >> 2);
++        p[3] = ((a[2] & 0x03) << 8) | a[5];
++        p[4] = (a[4] << 2) | (a[7] >> 6);
++        p[5] = ((a[7] & 0x3f) << 4) | (a[6] >> 4);
++        p[6] = ((a[6] & 0x0f) << 6) | (a[9] >> 2);
++        p[7] = ((a[9] & 0x03) << 8) | a[8];
++    } else if (bpp == 12) {
++        p[0] = (a[1] << 4) | (a[0] >> 4);
++        p[1] = ((a[0] & 0x0f) << 8) | a[3];
++        p[2] = (a[2] << 4) | (a[5] >> 4);
++        p[3] = ((a[5] & 0x0f) << 8) | a[4];
++    } else {
++        p[0] = (a[1] << 6) | (a[0] >> 2);
++        p[1] = ((a[0] & 0x03) << 12) | (a[3] << 4) | (a[2] >> 4);
++        p[2] = ((a[2] & 0x0f) << 10) | (a[5] << 2) | (a[4] >> 6);
++        p[3] = ((a[4] & 0x3f) << 8) | a[7];
++        p[4] = (a[6] << 6) | (a[9] >> 2);
++        p[5] = ((a[9] & 0x03) << 12) | (a[8] << 4) | (a[11] >> 4);
++        p[6] = ((a[11] & 0x0f) << 10) | (a[10] << 2) | (a[13] >> 6);
++        p[7] = ((a[13] & 0x3f) << 8) | a[12];
++    }
++}
++
++FILM_INLINE void film_pack(unsigned char *a, const int *p, int bpp)
++{
++    if (bpp == 10) {
++        a[1] = p[0] >> 2;
++        a[0] = ((p[0] & 3) << 6) | (p[1] >> 4);
++        a[3] = ((p[1] & 0xf) << 4) | (p[2] >> 6);
++        a[2] = ((p[2] & 0x3f) << 2) | (p[3] >> 8);
++        a[5] = p[3] & 0xff;
++        a[4] = p[4] >> 2;
++        a[7] = ((p[4] & 3) << 6) | (p[5] >> 4);
++        a[6] = ((p[5] & 0xf) << 4) | (p[6] >> 6);
++        a[9] = ((p[6] & 0x3f) << 2) | (p[7] >> 8);
++        a[8] = p[7] & 0xff;
++    } else if (bpp == 12) {
++        a[0] = ((p[0] & 0xf) << 4) | (p[1] >> 8);
++        a[1] = p[0] >> 4;
++        a[2] = p[2] >> 4;
++        a[3] = p[1] & 0xff;
++        a[4] = p[3] & 0xff;
++        a[5] = ((p[2] & 0xf) << 4) | (p[3] >> 8);
++    } else {
++        a[0]  = ((p[0] & 0x3f) << 2) | (p[1] >> 12);
++        a[1]  = p[0] >> 6;
++        a[2]  = ((p[1] & 0xf) << 4) | (p[2] >> 10);
++        a[3]  = (p[1] >> 4) & 0xff;
++        a[4]  = ((p[2] & 3) << 6) | (p[3] >> 8);
++        a[5]  = (p[2] >> 2) & 0xff;
++        a[6]  = p[4] >> 6;
++        a[7]  = p[3] & 0xff;
++        a[8]  = (p[5] >> 4) & 0xff;
++        a[9]  = ((p[4] & 0x3f) << 2) | (p[5] >> 12);
++        a[10] = (p[6] >> 2) & 0xff;
++        a[11] = ((p[5] & 0xf) << 4) | (p[6] >> 10);
++        a[12] = p[7] & 0xff;
++        a[13] = ((p[6] & 3) << 6) | (p[7] >> 8);
++    }
++}
++
++FILM_INLINE int film_clip(int v, int lo, int hi)
++{
++    return v < lo ? lo : (v > hi ? hi : v);
++}
++
++/*
++ * raw     : image RAW empaquetee (modifiee sur place)
++ * rowlen  : octets par ligne ; rows, rowpix : dimensions en pixels
++ * bpp     : 10, 12 ou 14 ; black, white : niveaux du capteur
++ * cfa     : cfa[R], cfa[G1], cfa[G2], cfa[B] = position dans le carre (x + 2*y),
++ *           cf. camera_sensor.cfa_offsets
++ * grain   : 0 aucun, 1 leger, 2 normal, 3 fort ; vignette : 0..3
++ * vcol    : tableau de rowpix/2 entiers (gains de colonne), requis si vignette > 0
++ */
++FILM_INLINE void film_process_bpp(unsigned char *raw, int rowlen, int rows, int rowpix, const int bpp,
++                                 int black, int white, const int *cfa, const film_profile *p,
++                                 int grain, int vignette, unsigned seed, int *vcol)
++{
++    const int s = bpp - 10;
++    const int chunk_px = bpp == 12 ? 4 : 8;
++    const int chunk_b = chunk_px * bpp / 8;
++    const int w = (rowpix / chunk_px) * chunk_px / 2, h = rows / 2, vmax = white - black;
++    const int k = film_vig_k[vignette & 3];
++    int qy, qx, j, c;
++    const int c0 = cfa[0], c1 = cfa[1], c2 = cfa[2], c3 = cfa[3];
++
++    if (vignette)
++        for (qx = 0; qx < w; qx++) vcol[qx] = film_vig_gain(qx, w, k);
++
++    for (qy = 0; qy < h; qy++) {
++        unsigned char *s0 = raw + (2 * qy) * rowlen;
++        unsigned char *s1 = s0 + rowlen;
++        unsigned st = (seed ^ (unsigned)(qy * 0x9E3779B9u)) | 1u;
++        int vr = vignette ? film_vig_gain(qy, h, k) : 4096;
++#ifdef FILM_PROGRESS
++        if ((qy & 15) == 0) FILM_PROGRESS(qy * 256 / h);
++#endif
++
++        for (qx = 0; qx < w; qx += chunk_px / 2, s0 += chunk_b, s1 += chunk_b) {
++            int a[8], b[8];
++            film_unpack(s0, a, bpp);
++            film_unpack(s1, b, bpp);
++            for (j = 0; j < chunk_px / 2; j++) {
++                /* les 4 pixels du carre : position x + 2*y */
++                int *px[4];
++                int R, G1, G2, B, r, g1, g2, bl, g, o[3], det, o0, o1, o2;
++                px[0] = &a[2 * j]; px[1] = &a[2 * j + 1];
++                px[2] = &b[2 * j]; px[3] = &b[2 * j + 1];
++                R = *px[c0]; G1 = *px[c1]; G2 = *px[c2]; B = *px[c3];
++
++                r  = film_clip(R - black, 0, vmax);
++                g1 = film_clip(G1 - black, 0, vmax);
++                g2 = film_clip(G2 - black, 0, vmax);
++                bl = film_clip(B - black, 0, vmax);
++                g = (g1 + g2) >> 1;
++
++                if (vignette) {
++                    int gain = (vr * vcol[qx + j]) >> 12;
++                    r = (r * gain) >> 12;
++                    g = (g * gain) >> 12;
++                    bl = (bl * gain) >> 12;
++                }
++                film_tetra(p, film_shape(p->shaper, r, s), film_shape(p->shaper, g, s),
++                           film_shape(p->shaper, bl, s), o);
++
++                if (grain) {
++                    int nz[4], m;
++                    for (m = 0; m < 4; m++) {
++                        int u, v;
++                        st = film_xs32(st); u = (int)(st >> 17);
++                        st = film_xs32(st); v = (int)(st >> 17);
++                        nz[m] = u + v - 32767;
++                    }
++                    for (c = 0; c < 3; c++) {
++                        int nc = (9 * nz[0] + 14 * nz[1 + c]) >> 4;
++                        int idx = film_clip(o[c] >> 6, 0, FILM_GRAIN_BINS - 1);
++                        int d = (nc * (int)p->grain[c * FILM_GRAIN_BINS + idx]) >> 16;
++                        if (grain == 1) d >>= 1;
++                        else if (grain == 3) d *= 2;
++                        o[c] += d;
++                    }
++                }
++
++                o0 = (o[0] * (1 << s) + 8) >> 4;
++                o1 = (o[1] * (1 << s) + 8) >> 4;
++                o2 = (o[2] * (1 << s) + 8) >> 4;
++                det = (G1 - G2) >> 1;
++                if (R  > black) *px[c0] = film_clip(o0 + black, 0, white);
++                if (G1 > black) *px[c1] = film_clip(o1 + det + black, 0, white);
++                if (G2 > black) *px[c2] = film_clip(o1 - det + black, 0, white);
++                if (B  > black) *px[c3] = film_clip(o2 + black, 0, white);
++            }
++            film_pack(s0, a, bpp);
++            film_pack(s1, b, bpp);
++        }
++    }
++}
++
++
++/* Fast path for 12-bit RGGB with white = 4095. The 3D table is read once per 4x4 pixels, for the mean
++ * colour; every pixel gets the film's tone curve (its response to grey) plus the colour correction
++ * of its 4x4 block. Detail therefore stays at full resolution. Grain comes from a noise table. */
++#ifndef FILM_GRAIN_NORMAL
++#define FILM_GRAIN_NORMAL 3             /* 2 = as in the profile */
++#define FILM_GRAIN_STRONG 5
++#endif
++#define FILM_TONE_N (4096 + 1024)       /* the bloom may reach beyond white */
++#define FILM_NOISE_W 2048               /* a tile of clumps : triplets per row, for 2x2 pixels each. A row starts at 0..2046 */
++#define FILM_NOISE_K 8                  /* rows; the first one follows once more, because rows run on into the next */
++#define FILM_NOISE_N (FILM_NOISE_W * (FILM_NOISE_K + 1))
++
++typedef struct {
++    unsigned short *tone[3];            /* FILM_TONE_N each : RAW level -> film output for grey, + 4 * black */
++    unsigned short *shape;              /* FILM_TONE_N : RAW level -> table coordinate (Q8) */
++    short          *noise;              /* FILM_NOISE_N x 3, half scale */
++    unsigned short  rel[256];           /* strength of the grain compared with the brightness (Q12), see FILM_GRAIN_AMP */
++    int             fine;               /* 1 = black and white film */
++} film_fast;
++
++static int film_fast_ok(int bpp, int rowpix, int rows, int white, const int *cfa)
++{
++    return bpp == 12 && rowpix > 64 && rowpix <= 4096 && (rowpix & 7) == 0 && (rows & 3) == 0 && white == 4095
++        && cfa[0] == 0 && cfa[1] == 1 && cfa[2] == 2 && cfa[3] == 3;
++}
++
++static void film_fast_noise(film_fast *t)
++{
++    unsigned st = 0x2545F491;
++    int i, m;
++    for (i = 0; i < FILM_NOISE_N; i++) {
++        int u, v;
++        st = film_xs32(st); u = (int)(st >> 17);
++        st = film_xs32(st); v = (int)(st >> 17);
++        for (m = 0; m < 3; m++) t->noise[3 * i + m] = (u + v - 32767) >> 1;     /* the same for all colours */
++    }
++    /* Single specks would vanish as soon as the picture is not seen at full size : blurred to grains of about 2 cells,
++       (1 2 1) / 4 along and across, and as strong as before. The tile goes on where it ends. */
++    {
++        const int N = 3 * FILM_NOISE_W * FILM_NOISE_K, W = 3 * FILM_NOISE_W;
++        short *z = t->noise;
++        for (i = N; i < N + W; i++) z[i] = z[i - N];
++        for (m = 0; m < 3; m++) {
++            int prev = z[N - 3 + m], cur, first = z[m];
++            for (i = m; i < N; i += 3) {
++                cur = z[i];
++                z[i] = (prev + 2 * cur + (i + 3 < N ? z[i + 3] : first)) >> 2;
++                prev = cur;
++            }
++        }
++        for (m = 0; m < W; m++) {
++            int prev = z[N - W + m], cur, first = z[m];
++            for (i = m; i < N; i += W) {
++                cur = z[i];
++                z[i] = film_clip((prev + 2 * cur + (i + W < N ? z[i + W] : first)) * 2 / 3, -32767, 32767);
++                prev = cur;
++            }
++        }
++        for (i = N; i < N + W; i++) z[i] = z[i - N];
++    }
++}
++
++/* Grain is black and white : red, green and blue change by the same percentage, so that no colour can appear,
++ * whatever the white balance. y = brightness of the square, a = strength for each colour */
++#define FILM_GRAIN_AMP(o0, o1, o2, gm)                                  \
++    do { int y_ = (o0 + 2 * o1 + o2) >> 8;                              \
++        y_ = t->rel[y_ > 255 ? 255 : y_] * (gm);                        \
++        a0 = (int)((unsigned)y_ * (unsigned)o0 >> 12);                  \
++        a1 = (int)((unsigned)y_ * (unsigned)o1 >> 12);                  \
++        a2 = (int)((unsigned)y_ * (unsigned)o2 >> 12); } while (0)
++
++/* wb : daylight white balance gains of R, G, B (Q8), i.e. what grey looks like in the RAW */
++static void film_fast_tone(film_fast *t, const film_profile *p, int black, const int *wb)
++{
++    int c, i, k, v[3], o[3];
++    const int vmax = 4095 - black;
++    for (c = 0; c < 3; c++)
++        for (i = vmax; i >= -black; i--) {
++            if (i >= 0) {
++                for (k = 0; k < 3; k++) v[k] = k == c ? i : film_clip(i * wb[c] / wb[k], 0, vmax);
++                film_tetra(p, film_shape(p->shaper, v[0], 2), film_shape(p->shaper, v[1], 2),
++                           film_shape(p->shaper, v[2], 2), o);
++                t->tone[c][i + black] = o[c] + 4 * black;
++            } else                              /* noise below black stays symmetrical */
++                t->tone[c][i + black] = o[c] + 4 * (i + black);
++        }
++    for (i = 0; i < 4096; i++) t->shape[i] = film_shape(p->shaper, i > black ? i - black : 0, 2);
++    for (; i < FILM_TONE_N; i++) {
++        for (c = 0; c < 3; c++) t->tone[c][i] = t->tone[c][4095];
++        t->shape[i] = t->shape[4095];
++    }
++    k = 512 + 65536 / wb[0] + 65536 / wb[2];        /* red + 2 * green + blue of a grey area, compared with green (Q8) */
++    for (i = 0; i < 256; i++) {
++        int g = (i * 256 + 128) * 256 / k;
++        c = g >> 6;
++        if (g < 64) g = 64;
++        t->rel[i] = film_clip(p->grain[FILM_GRAIN_BINS + (c > 255 ? 255 : c)] * 4096 / g, 0, 65535);
++    }
++    t->fine = p->name[0] == 'S' && p->name[1] == '/';
++}
++
++#define FILM_POS(v)     ((v) & ~((v) >> 31))
++#define FILM_12(v)      ((unsigned)(v) > 4095 ? ((v) < 0 ? 0 : 4095) : (v))
++
++/* reads 4 pixels of one line : x0, x1, x2, x3 */
++#define FILM_GET(s, x0, x1, x2, x3)                                     \
++    do { unsigned h0 = (s)[0], h1 = (s)[1], h2 = (s)[2];                \
++        x0 = h0 >> 4; x1 = ((h0 & 15) << 8) | (h1 >> 8);                \
++        x2 = ((h1 & 255) << 4) | (h2 >> 12); x3 = h2 & 4095; } while (0)
++#define FILM_PUT(s, x0, x1, x2, x3)                                     \
++    do { (s)[0] = ((x0) << 4) | ((x1) >> 8);                            \
++        (s)[1] = (((x1) & 255) << 8) | ((x2) >> 4);                     \
++        (s)[2] = (((x2) & 15) << 12) | (x3); } while (0)
++
++/* ---- Bloom, like a 1/4 Pro-Mist filter in front of the lens : a soft glow around bright lights and a slight
++ * veil. Worked out on a tiny copy of the picture (one point every 64 pixels), then added to the RAW before
++ * the film is applied. */
++#define BLOOM_CELL  64
++#define BLOOM_W     60                  /* points 0, 64, 128 ... for up to 3776 x 2816 pixels */
++#define BLOOM_H     45
++#define BLOOM_N     (BLOOM_W * BLOOM_H * 3)
++#define BLOOM_MAX   1000                /* RAW levels */
++#ifndef BLOOM_K
++#define BLOOM_K     22                  /* strongest glow, /256 of white */
++#define BLOOM_VEIL  70                  /* 1/70 of all light goes everywhere */
++#endif
++#define BLOOM_LINE  (3 * 3776 / 4)
++
++/* one pass along a line of n values, step st : a and b are the first and second weight, of 16 */
++static void film_bloom_blur(unsigned short *m, int n, int st, int times)
++{
++    while (times--) {
++        int i, prev = m[0], cur;
++        for (i = 0; i < n; i++, m += st) {
++            cur = *m;
++            *m = (prev + 2 * cur + (i < n - 1 ? m[st] : cur) + 2) >> 2;
++            prev = cur;
++        }
++        m -= n * st;
++    }
++}
++
++static void film_bloom_blur2(unsigned short *m, int times)
++{
++    int i;
++    for (i = 0; i < BLOOM_H * 3; i++) film_bloom_blur(m + i / 3 * BLOOM_W * 3 + i % 3, BLOOM_W, 3, times);
++    for (i = 0; i < BLOOM_W * 3; i++) film_bloom_blur(m + i, BLOOM_H, BLOOM_W * 3, times);
++}
++
++FILM_INLINE int film_min(int a, int b) { return a < b ? a : b; }
++
++/* raw : byte order of the camera. tmp : 2 * BLOOM_N shorts. out : BLOOM_N, RAW levels * 16 */
++static void film_bloom_map(const unsigned char *raw, int len, int rowpix, int rows, int black,
++                           const int *wb, unsigned short *tmp, unsigned short *out, int strength)
++{
++    /* 1 = normal, 2 = strong. The glow has the colour of the light itself, no tint */
++    const int gk = strength > 1 ? 2 * BLOOM_K : BLOOM_K * 6 / 11, veil = strength > 1 ? BLOOM_VEIL * 2 / 3 : BLOOM_VEIL * 3 / 2;
++    const int N = BLOOM_N, top = 4095 - black;
++    unsigned short *hi = tmp, *all = tmp + N;
++    static int row[2 * 3 * BLOOM_W];                       /* sums for one row of cells : bright, all */
++    int x, y, c, i, bright, cy, ny, cap[3], sum[3] = { 0, 0, 0 };
++    len >>= 1;
++
++    /* 1 : what is neutral in this light? Halfway between daylight and the mean colour of the picture */
++    for (y = 32; y < rows - 8; y += 64) {
++        const unsigned short *s = (const unsigned short *)raw + y * len + 3 * 4;
++        for (x = 16; x < rowpix - 40; x += 32, s += 24) {
++            int r = (s[0] >> 4) - black, g = (((s[0] & 15) << 8) | (s[1] >> 8)) - black;
++            int b = (((s[len] & 15) << 8) | (s[len + 1] >> 8)) - black;
++            if (g > 3000 || r > 3000 || b > 3000) continue;
++            sum[0] += r; sum[1] += g; sum[2] += b;
++        }
++    }
++    for (c = 0; c < 3; c++) {
++        int day = 256 * 256 / wb[c], g = sum[1] >> 8, q = g > 0 ? film_clip((sum[c]) / g, 80, 280) : day;
++        cap[c] = c == 1 ? top : film_min(top, top * ((day + q) >> 1) >> 8);
++    }
++
++    bright = (cap[0] + 2 * cap[1] + cap[2]) >> 3;       /* half of white */
++
++    /* 2 : light per cell, all of it and the bright lights, which are really much brighter than the sensor shows */
++    for (i = 0; i < 2 * N; i++) tmp[i] = 0;
++    for (i = 0; i < 6 * BLOOM_W; i++) row[i] = 0;
++    cy = 0; ny = 0;
++    for (y = 12; y < rows - 1; y += 16) {
++        const unsigned short *s = (const unsigned short *)raw + y * len + 6;
++        for (x = 8; x < rowpix - 32; x += 8, s += 6) {
++            int *q = row + ((x + 32) >> 6) * 3, v[3], e;
++            const unsigned short *u = s + len;
++            unsigned h0 = s[0], h1 = s[1], h2 = s[2];
++            v[0] = film_min(h0 >> 4, ((h1 & 255) << 4) | (h2 >> 12));       /* the darker of two : no hot pixels */
++            v[1] = film_min(((h0 & 15) << 8) | (h1 >> 8), h2 & 4095);
++            h0 = u[0]; h1 = u[1]; h2 = u[2];
++            v[2] = film_min(((h0 & 15) << 8) | (h1 >> 8), h2 & 4095);
++            for (c = 0; c < 3; c++) {
++                v[c] = film_min(v[c] - black, cap[c]);
++                q[c + 3 * BLOOM_W] += v[c];
++            }
++            e = ((v[0] + 2 * v[1] + v[2]) >> 2) - bright;                   /* bright as a whole, keeping its colour */
++            if (e > 0) {
++                e >>= 3; e = e * e >> 9;
++                for (c = 0; c < 3; c++) q[c] += v[c] * e >> 5;
++            }
++        }
++        ny++;
++        if (y + 16 >= rows - 1 || ((y + 16 + 32) >> 6) != cy) {   /* row of cells complete : means */
++            for (i = 0; i < 3 * BLOOM_W; i++) {
++                int nx = film_min((rowpix - 40 + 7) >> 3, (i / 3 * 64 + 31) >> 3) - (i >= 3 ? (i / 3 * 64 - 33) >> 3 : 0);
++                int j = cy * BLOOM_W * 3 + i;
++                if (nx > 0) { hi[j] = film_clip(row[i] / (nx * ny), 0, 65535); all[j] = film_clip(row[i + 3 * BLOOM_W] / (nx * ny) * 16, 0, 65535); }
++                else { hi[j] = hi[j - 3]; all[j] = all[j - 3]; }
++                row[i] = row[i + 3 * BLOOM_W] = 0;
++            }
++            cy++; ny = 0;
++        }
++    }
++    for (i = cy * BLOOM_W * 3; i < N; i++) { hi[i] = hi[i - BLOOM_W * 3]; all[i] = all[i - BLOOM_W * 3]; }
++    /* 3 : a tight glow and a wide one, 4 : the veil from everything */
++    film_bloom_blur2(hi, 1);
++    for (i = 0; i < N; i++) { out[i] = hi[i]; }
++    film_bloom_blur2(all, 10);
++    film_bloom_blur2(hi, 6);
++    for (i = 0; i < N; i += 3) {
++        /* compressed : a small lamp glows clearly, a big window does not drown the picture */
++        int v[3], m;
++        for (c = 0; c < 3; c++) v[c] = 2 * (out[i + c] + hi[i + c]);
++        m = ((v[0] + 2 * v[1] + v[2]) >> 2) + (bright >> 1);
++        for (c = 0; c < 3; c++) {
++            int g = (int)((unsigned)(v[c] * 256) / (unsigned)m);                /* Q8 */
++            g = ((g * bright * gk) >> 11) + all[i + c] / veil;       /* RAW levels * 16 */
++            out[i + c] = film_clip(g, 1, BLOOM_MAX * 16)     /* never 0 : film_bloom_line rounds down */;
++        }
++    }
++}
++
++/* the glow for the 4 lines from y on : one value per colour and 4 pixels, doubled (byte offsets) */
++static void film_bloom_line(const unsigned short *map, int y, int rowpix, unsigned short *line)
++{
++    const unsigned short *a = map + ((y + 2) >> 6) * BLOOM_W * 3, *b;
++    int f = (y + 2) & 63, x, k, c, v[3], d[3];
++    b = a + BLOOM_W * 3;
++    for (x = 0; x < rowpix; x += 64, a += 3, b += 3) {
++        for (c = 0; c < 3; c++) {
++            int l = a[c] * (64 - f) + b[c] * f, r = a[c + 3] * (64 - f) + b[c + 3] * f;     /* Q10 */
++            d[c] = (r - l) >> 4; v[c] = l + (d[c] >> 1);
++        }
++        for (k = 0; k < 16; k++, line += 3) {
++            line[0] = (v[0] >> 10) << 1; line[1] = (v[1] >> 10) << 1; line[2] = (v[2] >> 10) << 1;
++            v[0] += d[0]; v[1] += d[1]; v[2] += d[2];
++        }
++    }
++}
++
++/* The sensor's defects have the value 0 : Canon marks them, and mends them when it makes the JPEG. They must still be
++   0 after the film, or Canon mends the wrong ones. Before the film (DNG byte order) they get the value of a neighbour... */
++#define FILM_MARKS 1024                 /* for 4 lines; more than that is a black picture, where it does not matter */
++static struct { unsigned char *p; int odd; } film_marks[FILM_MARKS];
++static int film_marks_n;
++
++static int film_bad_get(const unsigned char *r, int x)
++{
++    r += (x >> 1) * 3;
++    return x & 1 ? (r[1] & 15) << 8 | r[2] : r[0] << 4 | r[1] >> 4;
++}
++
++/* 4 lines, x0 and x1 multiples of 8, raw 4 byte aligned */
++static void film_bad_fill(unsigned char *raw, int len, int x0, int x1)
++{
++    int k, x, i;
++    film_marks_n = 0;
++    for (k = 0; k < 4; k++, raw += len) {
++        const unsigned *w = (const unsigned *)(raw + x0 / 2 * 3);
++        for (x = x0; x < x1; x += 8, w += 3) {
++            /* a pixel can only be 0 if one of its bytes is */
++            const unsigned a = w[0], b = w[1], c = w[2];
++#define FILM_Z(v)   (((v) - 0x01010101u) & ~(v))
++            if (((FILM_Z(a) | FILM_Z(b) | FILM_Z(c)) & 0x80808080u) == 0) continue;
++#undef FILM_Z
++            for (i = x; i < x + 8; i++) {
++                unsigned char *r;
++                int v;
++                if (film_bad_get(raw, i) != 0 || film_marks_n >= FILM_MARKS) continue;
++                v = film_bad_get(raw, i - 2);
++                if (v == 0) v = film_bad_get(raw, i + 2);
++                r = raw + (i >> 1) * 3;
++                film_marks[film_marks_n].p = r; film_marks[film_marks_n++].odd = i & 1;
++                if (i & 1) { r[1] = (r[1] & 0xF0) | v >> 8; r[2] = v; }
++                else       { r[0] = v >> 4; r[1] = (r[1] & 15) | (v & 15) << 4; }
++            }
++        }
++    }
++}
++
++/* ...and afterwards (byte order of the camera, raw is 2 byte aligned) the 0 again */
++static void film_bad_mark(void)
++{
++    int i;
++#define FILM_B(p)   (*(unsigned char *)((unsigned long)(p) ^ 1))
++    for (i = 0; i < film_marks_n; i++) {
++        unsigned char *r = film_marks[i].p;
++        if (film_marks[i].odd) { FILM_B(r + 1) &= 0xF0; FILM_B(r + 2) = 0; }
++        else                   { FILM_B(r) = 0; FILM_B(r + 1) &= 15; }
++    }
++#undef FILM_B
++}
++
++/* swaps the two bytes of each halfword */
++static void film_swap(unsigned char *p, int bytes)
++{
++    unsigned short *s = (unsigned short *)p;
++    for (bytes >>= 1; bytes > 0; bytes--, s++) *s = (unsigned short)((*s >> 8) | (*s << 8));
++}
++
++/* four RAW lines (len bytes each, 2-byte aligned), pixels x0 to x1 (multiples of 4). Leaves pixels at
++ * or below black alone : used for the masked border, from which the camera may take its black level. */
++static void film_lines4(unsigned char *raw, int len, int x0, int x1, int black, const film_profile *p,
++                        const film_fast *t, int grain, unsigned seed)
++{
++    const int n = p->n;
++    const unsigned short *t0 = t->tone[0] + black, *t1 = t->tone[1] + black, *t2 = t->tone[2] + black;
++    const int gs = 16, gm = grain == 1 ? 1 : grain == 3 ? FILM_GRAIN_STRONG : FILM_GRAIN_NORMAL;
++    const unsigned r1 = film_xs32(seed | 1u), r2 = film_xs32(r1);
++    const short *nz = t->noise + 3 * ((r1 >> 9) & 2047), *nz2 = t->noise + 3 * ((r2 >> 9) & 2047);
++    unsigned short *s = (unsigned short *)raw + x0 / 4 * 3;
++    int x, k;
++    len >>= 1;
++    nz += x0 / 4 * 6; nz2 += x0 / 4 * 6;
++
++    for (x = x0; x < x1; x += 4, s += 3) {
++        int R[4], G[4], H[4], B[4], r[4], g[4], b[4];
++        int mr = 2, mg = 2, mb = 2, o[3], d0, d1, d2, a0 = 0, a1 = 0, a2 = 0;
++        FILM_GET(s, R[0], G[0], R[1], G[1]);
++        FILM_GET(s + len, H[0], B[0], H[1], B[1]);
++        FILM_GET(s + 2 * len, R[2], G[2], R[3], G[3]);
++        FILM_GET(s + 3 * len, H[2], B[2], H[3], B[3]);
++        for (k = 0; k < 4; k++) {
++            int u = R[k] - black, v = G[k] - black, w = H[k] - black, z = B[k] - black;
++            r[k] = u = FILM_POS(u); mr += u;
++            g[k] = v = (FILM_POS(v) + FILM_POS(w)) >> 1; mg += v;
++            b[k] = z = FILM_POS(z); mb += z;
++        }
++        mr >>= 2; mg >>= 2; mb >>= 2;
++        film_tetra(p, film_shape(p->shaper, mr, 2), film_shape(p->shaper, mg, 2), film_shape(p->shaper, mb, 2), o);
++        d0 = o[0] - t0[mr] + 2; d1 = o[1] - t1[mg] + 2; d2 = o[2] - t2[mb] + 2;
++        if (grain) FILM_GRAIN_AMP(o[0], o[1], o[2], gm);
++        for (k = 0; k < 4; k++) {
++            const short *q = k < 2 ? nz + 3 * k : nz2 + 3 * k - 6;
++            int v, det = (G[k] - H[k]) >> 1;
++            if (R[k] > black) { v = ((t0[r[k]] + d0 + ((q[0] * a0) >> gs)) >> 2) + black; R[k] = FILM_12(v); }
++            v = ((t1[g[k]] + d1 + ((q[1] * a1) >> gs)) >> 2) + black;
++            if (G[k] > black) { int e = v + det; G[k] = FILM_12(e); }
++            if (H[k] > black) { int e = v - det; H[k] = FILM_12(e); }
++            if (B[k] > black) { v = ((t2[b[k]] + d2 + ((q[2] * a2) >> gs)) >> 2) + black; B[k] = FILM_12(v); }
++        }
++        nz += 6; nz2 += 6;
++        FILM_PUT(s, R[0], G[0], R[1], G[1]);
++        FILM_PUT(s + len, H[0], B[0], H[1], B[1]);
++        FILM_PUT(s + 2 * len, R[2], G[2], R[3], G[3]);
++        FILM_PUT(s + 3 * len, H[2], B[2], H[3], B[3]);
++    }
++}
++
++/* (a * low or high half of b) >> 16, + c : one instruction each on ARMv5E */
++#if defined(__arm__) && !defined(__thumb__)
++#define FILM_MLAL(r, a, b, c)   asm("smlawb %0, %1, %2, %3" : "=r"(r) : "r"(a), "r"(b), "r"(c))
++#define FILM_MLAH(r, a, b, c)   asm("smlawt %0, %1, %2, %3" : "=r"(r) : "r"(a), "r"(b), "r"(c))
++#define FILM_MUL(r, a, b)       asm("smulbb %0, %1, %2" : "=r"(r) : "r"(a), "r"(b))
++#define FILM_MLA(r, a, b)       asm("smlabb %0, %1, %2, %0" : "+r"(r) : "r"(a), "r"(b))
++#else
++#define FILM_MLAL(r, a, b, c)   (r) = (int)(((long long)(a) * (short)(b)) >> 16) + (c)
++#define FILM_MLAH(r, a, b, c)   (r) = (int)(((long long)(a) * (short)((b) >> 16)) >> 16) + (c)
++#define FILM_MUL(r, a, b)       (r) = (a) * (b)
++#define FILM_MLA(r, a, b)       (r) += (a) * (b)
++#endif
++#define FILM_AT(tab, off)       (*(const unsigned short *)((const char *)(tab) + (off)))
++
++/* Same calculation, for the picture itself, but one colour correction for 8x4 pixels, and with bloom (film_bloom_line). The RAW comes in the byte order
++ * of the DNG and is left in that of the camera, which saves a separate pass. Pixel values are kept doubled : they are byte offsets into
++ * the tables. Every green pixel goes through the curve by itself. */
++static void film_lines4_coarse(unsigned char *raw, int len, int x0, int x1, const film_profile *p,
++                             const film_fast *t, int grain, int row, const unsigned short *bloom)
++{
++    /* the tile moves sideways at random each time it has been used up */
++    const unsigned r1 = film_xs32((unsigned)(row / (FILM_NOISE_K / 2) + 1) * 0x9E3779B9u);
++    const int *nz = (const int *)(t->noise + 3 * (((r1 >> 9) & 2046) + row % (FILM_NOISE_K / 2) * 2 * FILM_NOISE_W) + x0 / 4 * 6);
++    const int *nz2 = nz + 3 * FILM_NOISE_W / 2;
++    const int gm = grain == 0 ? 0 : grain == 1 ? 1 : grain == 3 ? FILM_GRAIN_STRONG : FILM_GRAIN_NORMAL;
++    unsigned short *s = (unsigned short *)raw + x0 / 4 * 3, *send = (unsigned short *)raw + x1 / 4 * 3;
++    const int n = p->n, sr = n * n * 6, sg = n * 6;
++    int px[4][8];
++    bloom += x0 / 4 * 3;
++
++    for (; s < send; s += 6) {
++        const unsigned short *t0 = t->tone[0], *t1 = t->tone[1], *t2 = t->tone[2];
++        int d0, d1, d2, a0, a1, a2, clip = 0;
++        {
++            int mr = 8, mg = 16, mb = 8, o0, o1, o2;
++            {
++                const unsigned short *q = s;
++                int k;
++#define FILM_IN4(k, i, ma, mb)                                                  \
++                { unsigned h0 = q[3 * i / 4], h1 = q[3 * i / 4 + 1], h2 = q[3 * i / 4 + 2], v, w;           \
++                  v = (h0 & 255) << 5; w = h0 >> 12; v |= w << 1; ma += v; px[k][i + 0] = v; \
++                  v = (h0 >> 8) & 15; w = h1 & 255; v = w | (v << 8); v <<= 1; mb += v; px[k][i + 1] = v; \
++                  v = (h1 >> 8) << 5; w = (h2 >> 4) & 15; v |= w << 1; ma += v; px[k][i + 2] = v; \
++                  v = h2 & 15; w = h2 >> 8; v = w | (v << 8); v <<= 1; mb += v; px[k][i + 3] = v; \
++                }
++#define FILM_IN(k, ma, mb) FILM_IN4(k, 0, ma, mb) FILM_IN4(k, 4, ma, mb)     \
++                q = (const unsigned short *)((const char *)q + len);
++                (void)k;
++                FILM_IN(0, mr, mg) FILM_IN(1, mg, mb) FILM_IN(2, mr, mg) FILM_IN(3, mg, mb)
++            }
++            mr = (mr >> 3) & ~1; mg = (mg >> 4) & ~1; mb = (mb >> 3) & ~1;
++            {
++                const unsigned short *sh = t->shape;
++                mr += bloom[0]; mg += bloom[1]; mb += bloom[2];
++                int cr = FILM_AT(sh, mr), cg = FILM_AT(sh, mg), cb = FILM_AT(sh, mb);
++                int ir = cr >> 8, ig = cg >> 8, ib = cb >> 8, a, b, w0, w1, w2, w3;
++                const char *b0, *b1, *b2, *b3;
++                cr &= 255; cg &= 255; cb &= 255;
++                if (ir >= n - 1) { ir = n - 2; cr = 256; }
++                if (ig >= n - 1) { ig = n - 2; cg = 256; }
++                if (ib >= n - 1) { ib = n - 2; cb = 256; }
++                b0 = (const char *)p->lut + ir * sr + ig * sg + ib * 6;
++                b3 = b0 + sr + sg + 6;
++                if (cr >= cg) {
++                    if (cg >= cb)      { a = sr; b = 6;  w0 = cr; w1 = cg; w2 = cb; }
++                    else if (cr >= cb) { a = sr; b = sg; w0 = cr; w1 = cb; w2 = cg; }
++                    else               { a = 6;  b = sg; w0 = cb; w1 = cr; w2 = cg; }
++                } else {
++                    if (cr >= cb)      { a = sg; b = 6;  w0 = cg; w1 = cr; w2 = cb; }
++                    else if (cg >= cb) { a = sg; b = sr; w0 = cg; w1 = cb; w2 = cr; }
++                    else               { a = 6;  b = sr; w0 = cb; w1 = cg; w2 = cr; }
++                }
++                b1 = b0 + a; b2 = b3 - b;
++                w3 = w2; w2 = w1 - w2; w1 = w0 - w1; w0 = 256 - w0;
++#define FILM_MIX(o, c)                                                      \
++                { int v0 = FILM_AT(b0, 2 * c), v1 = FILM_AT(b1, 2 * c);     \
++                  FILM_MUL(o, v0, w0); FILM_MLA(o, v1, w1);                 \
++                  v0 = FILM_AT(b2, 2 * c); v1 = FILM_AT(b3, 2 * c);         \
++                  FILM_MLA(o, v0, w2); FILM_MLA(o, v1, w3); o >>= 8; }
++                FILM_MIX(o0, 0) FILM_MIX(o1, 1) FILM_MIX(o2, 2)
++            }
++            {
++                FILM_GRAIN_AMP(o0, o1, o2, gm);
++            }
++            d0 = o0 - FILM_AT(t0, mr) + 4 * p->black + 2;
++            d1 = o1 - FILM_AT(t1, mg) + 4 * p->black + 2;
++            d2 = o2 - FILM_AT(t2, mb) + 4 * p->black + 2;
++        }
++        {
++            t0 = (const unsigned short *)((const char *)t0 + bloom[0]);
++            t1 = (const unsigned short *)((const char *)t1 + bloom[1]);
++            t2 = (const unsigned short *)((const char *)t2 + bloom[2]);
++            /* n0 : R,G  n1 : B,R  n2 : G,B of the noise ; two squares */
++#define FILM_OUT(q, x0, x1, x2, x3)                                         \
++            { unsigned h; clip |= x0 | x1 | x2 | x3;                        \
++              h = (x0 >> 2) << 4; (q)[0] = h | (x1 >> 10);                  \
++              h = (x1 >> 2) << 8; (q)[1] = h | (x2 >> 6);                   \
++              h = (x2 >> 2) << 12; (q)[2] = h | (x3 >> 2); }
++#define FILM_PAIR(k, i, nzp)                                                   \
++            {                                                               \
++                int n0 = nzp[3 * i / 4], n1 = nzp[3 * i / 4 + 1], n2 = nzp[3 * i / 4 + 2], e, f, x0, x1, x2, x3; \
++                unsigned short *q = (unsigned short *)((char *)(s + 3 * i / 4) + (k) * len); \
++                FILM_MLAL(e, a0, n0, d0); FILM_MLAH(f, a0, n1, d0);         \
++                x0 = FILM_AT(t0, px[k][i + 0]) + e; x2 = FILM_AT(t0, px[k][i + 2]) + f; \
++                FILM_MLAH(e, a1, n0, d1); FILM_MLAL(f, a1, n2, d1);         \
++                x1 = FILM_AT(t1, px[k][i + 1]) + e; x3 = FILM_AT(t1, px[k][i + 3]) + f; \
++                FILM_CLIP4 FILM_OUT(q, x0, x1, x2, x3)                      \
++                q = (unsigned short *)((char *)q + len);                    \
++                x0 = FILM_AT(t1, px[k + 1][i + 0]) + e; x2 = FILM_AT(t1, px[k + 1][i + 2]) + f; \
++                FILM_MLAL(e, a2, n1, d2); FILM_MLAH(f, a2, n2, d2);         \
++                x1 = FILM_AT(t2, px[k + 1][i + 1]) + e; x3 = FILM_AT(t2, px[k + 1][i + 3]) + f; \
++                FILM_CLIP4 FILM_OUT(q, x0, x1, x2, x3)                      \
++            }
++#define FILM_CLIP4
++            FILM_PAIR(0, 0, nz) FILM_PAIR(2, 0, nz2) FILM_PAIR(0, 4, nz) FILM_PAIR(2, 4, nz2)
++#undef FILM_CLIP4
++#define FILM_CLIP1(x) if ((unsigned)x > 16383) x = x < 0 ? 0 : 16383;
++#define FILM_CLIP4 FILM_CLIP1(x0) FILM_CLIP1(x1) FILM_CLIP1(x2) FILM_CLIP1(x3)
++            if ((unsigned)clip > 16383) {       /* something black or burnt out : once more, with limits */
++                FILM_PAIR(0, 0, nz) FILM_PAIR(2, 0, nz2) FILM_PAIR(0, 4, nz) FILM_PAIR(2, 4, nz2)
++            }
++        }
++        nz += 6; nz2 += 6; bloom += 6;
++    }
++}
++#undef FILM_CLIP1
++#undef FILM_CLIP4
++#undef FILM_IN
++#undef FILM_IN4
++#undef FILM_MIX
++#undef FILM_OUT
++#undef FILM_PAIR
++
++static void film_lines4_fine(unsigned char *raw, int len, int x0, int x1, const film_profile *p,
++                             const film_fast *t, int grain, int row, const unsigned short *bloom)
++{
++    /* the tile moves sideways at random each time it has been used up */
++    const unsigned r1 = film_xs32((unsigned)(row / (FILM_NOISE_K / 2) + 1) * 0x9E3779B9u);
++    const int *nz = (const int *)(t->noise + 3 * (((r1 >> 9) & 2046) + row % (FILM_NOISE_K / 2) * 2 * FILM_NOISE_W) + x0 / 4 * 6);
++    const int *nz2 = nz + 3 * FILM_NOISE_W / 2;
++    const int gm = grain == 0 ? 0 : grain == 1 ? 1 : grain == 3 ? FILM_GRAIN_STRONG : FILM_GRAIN_NORMAL;
++    unsigned short *s = (unsigned short *)raw + x0 / 4 * 3, *send = (unsigned short *)raw + x1 / 4 * 3;
++    const int n = p->n, sr = n * n * 6, sg = n * 6;
++    int px[4][4];
++    bloom += x0 / 4 * 3;
++
++    for (; s < send; s += 3) {
++        const unsigned short *t0 = t->tone[0], *t1 = t->tone[1], *t2 = t->tone[2];
++        int d0, d1, d2, a0, a1, a2, clip = 0;
++        {
++            int mr = 4, mg = 8, mb = 4, o0, o1, o2;
++            {
++                const unsigned short *q = s;
++                int k;
++#define FILM_IN(k, ma, mb)                                                  \
++                { unsigned h0 = q[0], h1 = q[1], h2 = q[2], v, w;           \
++                  v = (h0 & 255) << 5; w = h0 >> 12; v |= w << 1; ma += v; px[k][0] = v; \
++                  v = (h0 >> 8) & 15; w = h1 & 255; v = w | (v << 8); v <<= 1; mb += v; px[k][1] = v; \
++                  v = (h1 >> 8) << 5; w = (h2 >> 4) & 15; v |= w << 1; ma += v; px[k][2] = v; \
++                  v = h2 & 15; w = h2 >> 8; v = w | (v << 8); v <<= 1; mb += v; px[k][3] = v; \
++                  q = (const unsigned short *)((const char *)q + len); }
++                (void)k;
++                FILM_IN(0, mr, mg) FILM_IN(1, mg, mb) FILM_IN(2, mr, mg) FILM_IN(3, mg, mb)
++            }
++            mr = (mr >> 2) & ~1; mg = (mg >> 3) & ~1; mb = (mb >> 2) & ~1;
++            {
++                const unsigned short *sh = t->shape;
++                mr += bloom[0]; mg += bloom[1]; mb += bloom[2];
++                int cr = FILM_AT(sh, mr), cg = FILM_AT(sh, mg), cb = FILM_AT(sh, mb);
++                int ir = cr >> 8, ig = cg >> 8, ib = cb >> 8, a, b, w0, w1, w2, w3;
++                const char *b0, *b1, *b2, *b3;
++                cr &= 255; cg &= 255; cb &= 255;
++                if (ir >= n - 1) { ir = n - 2; cr = 256; }
++                if (ig >= n - 1) { ig = n - 2; cg = 256; }
++                if (ib >= n - 1) { ib = n - 2; cb = 256; }
++                b0 = (const char *)p->lut + ir * sr + ig * sg + ib * 6;
++                b3 = b0 + sr + sg + 6;
++                if (cr >= cg) {
++                    if (cg >= cb)      { a = sr; b = 6;  w0 = cr; w1 = cg; w2 = cb; }
++                    else if (cr >= cb) { a = sr; b = sg; w0 = cr; w1 = cb; w2 = cg; }
++                    else               { a = 6;  b = sg; w0 = cb; w1 = cr; w2 = cg; }
++                } else {
++                    if (cr >= cb)      { a = sg; b = 6;  w0 = cg; w1 = cr; w2 = cb; }
++                    else if (cg >= cb) { a = sg; b = sr; w0 = cg; w1 = cb; w2 = cr; }
++                    else               { a = 6;  b = sr; w0 = cb; w1 = cg; w2 = cr; }
++                }
++                b1 = b0 + a; b2 = b3 - b;
++                w3 = w2; w2 = w1 - w2; w1 = w0 - w1; w0 = 256 - w0;
++#define FILM_MIX(o, c)                                                      \
++                { int v0 = FILM_AT(b0, 2 * c), v1 = FILM_AT(b1, 2 * c);     \
++                  FILM_MUL(o, v0, w0); FILM_MLA(o, v1, w1);                 \
++                  v0 = FILM_AT(b2, 2 * c); v1 = FILM_AT(b3, 2 * c);         \
++                  FILM_MLA(o, v0, w2); FILM_MLA(o, v1, w3); o >>= 8; }
++                FILM_MIX(o0, 0) FILM_MIX(o1, 1) FILM_MIX(o2, 2)
++            }
++            {
++                FILM_GRAIN_AMP(o0, o1, o2, gm);
++            }
++            d0 = o0 - FILM_AT(t0, mr) + 4 * p->black + 2;
++            d1 = o1 - FILM_AT(t1, mg) + 4 * p->black + 2;
++            d2 = o2 - FILM_AT(t2, mb) + 4 * p->black + 2;
++        }
++        {
++            t0 = (const unsigned short *)((const char *)t0 + bloom[0]);
++            t1 = (const unsigned short *)((const char *)t1 + bloom[1]);
++            t2 = (const unsigned short *)((const char *)t2 + bloom[2]);
++            /* n0 : R,G  n1 : B,R  n2 : G,B of the noise ; two squares */
++#define FILM_OUT(q, x0, x1, x2, x3)                                         \
++            { unsigned h; clip |= x0 | x1 | x2 | x3;                        \
++              h = (x0 >> 2) << 4; (q)[0] = h | (x1 >> 10);                  \
++              h = (x1 >> 2) << 8; (q)[1] = h | (x2 >> 6);                   \
++              h = (x2 >> 2) << 12; (q)[2] = h | (x3 >> 2); }
++#define FILM_PAIR(k, nzp)                                                   \
++            {                                                               \
++                int n0 = nzp[0], n1 = nzp[1], n2 = nzp[2], e, f, x0, x1, x2, x3; \
++                unsigned short *q = (unsigned short *)((char *)s + (k) * len); \
++                FILM_MLAL(e, a0, n0, d0); FILM_MLAH(f, a0, n1, d0);         \
++                x0 = FILM_AT(t0, px[k][0]) + e; x2 = FILM_AT(t0, px[k][2]) + f; \
++                FILM_MLAH(e, a1, n0, d1); FILM_MLAL(f, a1, n2, d1);         \
++                x1 = FILM_AT(t1, px[k][1]) + e; x3 = FILM_AT(t1, px[k][3]) + f; \
++                FILM_CLIP4 FILM_OUT(q, x0, x1, x2, x3)                      \
++                q = (unsigned short *)((char *)q + len);                    \
++                x0 = FILM_AT(t1, px[k + 1][0]) + e; x2 = FILM_AT(t1, px[k + 1][2]) + f; \
++                FILM_MLAL(e, a2, n1, d2); FILM_MLAH(f, a2, n2, d2);         \
++                x1 = FILM_AT(t2, px[k + 1][1]) + e; x3 = FILM_AT(t2, px[k + 1][3]) + f; \
++                FILM_CLIP4 FILM_OUT(q, x0, x1, x2, x3)                      \
++            }
++#define FILM_CLIP4
++            FILM_PAIR(0, nz) FILM_PAIR(2, nz2)
++#undef FILM_CLIP4
++#define FILM_CLIP1(x) if ((unsigned)x > 16383) x = x < 0 ? 0 : 16383;
++#define FILM_CLIP4 FILM_CLIP1(x0) FILM_CLIP1(x1) FILM_CLIP1(x2) FILM_CLIP1(x3)
++            if ((unsigned)clip > 16383) {       /* something black or burnt out : once more, with limits */
++                FILM_PAIR(0, nz) FILM_PAIR(2, nz2)
++            }
++        }
++        nz += 3; nz2 += 3; bloom += 3;
++    }
++}
++#undef FILM_CLIP1
++#undef FILM_CLIP4
++#undef FILM_IN
++#undef FILM_MIX
++#undef FILM_OUT
++#undef FILM_PAIR
++
++/* Colour films: one colour correction for 8x4 pixels. Black and white: 4x4, else edges get coloured fringes */
++static void film_lines4_fast(unsigned char *raw, int len, int x0, int x1, const film_profile *p,
++                             const film_fast *t, int grain, int row, const unsigned short *bloom)
++{
++    if (t->fine) film_lines4_fine(raw, len, x0, x1, p, t, grain, row, bloom);
++    else film_lines4_coarse(raw, len, x0, x1, p, t, grain, row, bloom);
++}
++
++/* Une copie de la boucle par format RAW : bpp et les decalages deviennent des constantes. */
++static void film_process(unsigned char *raw, int rowlen, int rows, int rowpix, int bpp,
++                         int black, int white, const int *cfa, const film_profile *p,
++                         int grain, int vignette, unsigned seed, int *vcol)
++{
++    if (bpp == 10)
++        film_process_bpp(raw, rowlen, rows, rowpix, 10, black, white, cfa, p, grain, vignette, seed, vcol);
++    else if (bpp == 12)
++        film_process_bpp(raw, rowlen, rows, rowpix, 12, black, white, cfa, p, grain, vignette, seed, vcol);
++    else
++        film_process_bpp(raw, rowlen, rows, rowpix, 14, black, white, cfa, p, grain, vignette, seed, vcol);
++}
++
++#endif
+diff --git a/modules/games/gui_sokoban.c b/modules/games/gui_sokoban.c
+index f928bdc..4c4e89a 100644
+--- a/modules/games/gui_sokoban.c
++++ b/modules/games/gui_sokoban.c
+@@ -494,7 +494,7 @@ int _run()
+ int _module_loader( __attribute__ ((unused))unsigned int* chdk_export_list )
+ {
+     sconf.sokoban_level = 0;
+-    config_restore(&conf_info[0], "A/CHDK/MODULES/CFG/sokoban.cfg", 0);
++    config_restore(&conf_info[0], "A/CHDK/MODFILM/CFG/sokoban.cfg", 0);
+     return 0;
+ }
+ 
+@@ -504,7 +504,7 @@ int _module_loader( __attribute__ ((unused))unsigned int* chdk_export_list )
+ //---------------------------------------------------------
+ int _module_unloader()
+ {
+-    config_save(&conf_info[0], "A/CHDK/MODULES/CFG/sokoban.cfg", 99000);
++    config_save(&conf_info[0], "A/CHDK/MODFILM/CFG/sokoban.cfg", 99000);
+     return 0;
+ }
+ 
+diff --git a/modules/module_exportlist.c b/modules/module_exportlist.c
+index 37ddddf..ece7a8f 100644
+--- a/modules/module_exportlist.c
++++ b/modules/module_exportlist.c
+@@ -22,6 +22,8 @@
+             &librawop
+             &libmotiondetect
+             &libcurves
++            &libfilm
++            filmcam_progress
+             &libdng
+             &libfselect
+             &libmpopup
+diff --git a/modules/module_load.c b/modules/module_load.c
+index d872373..6975bac 100644
+--- a/modules/module_load.c
++++ b/modules/module_load.c
+@@ -36,7 +36,7 @@ static module_entry modules[MAX_NUM_LOADED_MODULES];
+ //-----------------------------------------------
+ 
+ #define BUFFER_FOR_READ_SIZE    4096
+-#define MODULES_PATH            "A/CHDK/MODULES/"       // Module folder, module files are only loaded from here
++#define MODULES_PATH            "A/CHDK/MODFILM/"       // Module folder, module files are only loaded from here
+ 
+ // Generate a unique hash of the full module path
+ // Can't use lang_strhash31 as we want case-insensitive hashes here
+diff --git a/modules/user_menu_edit.c b/modules/user_menu_edit.c
+index 6f21fb3..ff7801f 100644
+--- a/modules/user_menu_edit.c
++++ b/modules/user_menu_edit.c
+@@ -707,7 +707,7 @@ static void uedit_set(unsigned int actn)
+             libfselect->file_select(LANG_MENU_USER_MENU_SCRIPT_ADD, conf.script_file, "A/CHDK/SCRIPTS", gui_uedit_script_selected);
+             break;
+         case UEDIT_MODULE:
+-            libfselect->file_select(LANG_MENU_USER_MENU_MODULE_ADD, "A/CHDK/MODULES", "A/CHDK/MODULES", gui_uedit_module_selected);
++            libfselect->file_select(LANG_MENU_USER_MENU_MODULE_ADD, "A/CHDK/MODFILM", "A/CHDK/MODFILM", gui_uedit_module_selected);
+             break;
+         case UEDIT_REMOVE:
+             del_usermenu();
+diff --git a/platform/ixus85_sd770/sub/100a/capt_seq.c b/platform/ixus85_sd770/sub/100a/capt_seq.c
+index d1a7b4d..ccfb317 100644
+--- a/platform/ixus85_sd770/sub/100a/capt_seq.c
++++ b/platform/ixus85_sd770/sub/100a/capt_seq.c
+@@ -154,6 +154,7 @@ void __attribute__((naked,noinline)) capt_seq_task() // OK
+ 
+ 		"loc_FF85DF3C:\n"
+ 		"BL      sub_FF95CD34\n"
++		"BL      filmcam_shot_begin\n" // + FilmCam
+ 		"BL      sub_FF86CF6C\n" // LOCATION: PropertyCase.c:0
+ 		"STR     R0, [R4,#0x14]\n"
+ 		"MOV     R0, R4\n"
+@@ -375,6 +376,7 @@ void __attribute__((naked,noinline)) sub_FF85E1B4_my() // OK
+ 		"MOVNE   R1, #1\n"
+ 		"BNE     sub_FF85C50C\n" // LOCATION: SsShootCtrl.c:0
+ 		"BL      sub_FF95CD34\n"
++		"BL      filmcam_shot_begin\n" // + FilmCam
+ 		"BL      sub_FF86CF6C\n" // LOCATION: PropertyCase.c:0
+ 		"STR     R0, [R4,#0x14]\n"
+ 		"MOV     R0, R4\n"
