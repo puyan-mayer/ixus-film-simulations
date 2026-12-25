@@ -1,6 +1,6 @@
 # IXUS Film Simulations
 
-Kostenlose Filmsimulationen für die **Canon IXUS 85 IS / PowerShot SD770 IS**: elf Filmlooks, Korn und Bloom direkt im normalen Kameramenü.
+Kostenlose Filmsimulationen für die **Canon IXUS 85 IS / PowerShot SD770 IS**: elf Filmlooks, Korn und Bloom direkt im normalen Kameramenü. Die Fotos kommen fertig aus der Kamera (SOOC, Straight out of Camera), ganz ohne Bearbeitung.
 Jedes Foto wird zweimal gespeichert: als entwickeltes JPG und als unveränderte RAW-Datei (DNG).
 
 Die Software läuft von der Speicherkarte. In den Speicher der Kamera wird nichts geschrieben. Mit einer anderen Karte hast du wieder die originale Kamera.

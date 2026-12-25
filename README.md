@@ -1,6 +1,6 @@
 # IXUS Film Simulations
 
-Free film simulations for the **Canon IXUS 85 IS / PowerShot SD770 IS**: eleven film looks, grain and bloom inside the camera's own menu.
+Free film simulations for the **Canon IXUS 85 IS / PowerShot SD770 IS**: eleven film looks, grain and bloom inside the camera's own menu. The photos are finished straight out of camera (SOOC), with no editing.
 Every photo is saved twice: as a developed JPG and as an untouched RAW file (DNG).
 
 The software runs from the memory card. It writes nothing into the camera's own memory. Put in another card and you have the original camera again.
