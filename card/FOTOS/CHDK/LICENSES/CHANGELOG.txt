@@ -1,0 +1,9 @@
+Changes to the spektrafilm film data
+by Puyan Mayer, 2026
+
+All films: the published film data was converted into tables for the sensor
+of the Canon IXUS 85 IS / PowerShot SD770 IS (*.FLM), using filmlab from
+https://github.com/younes-mahfoudi/chdk-film-simulation
+
+KKODA64.FLM (Kodachrome 64) and KVIS250D.FLM (Vision3 250D):
+the grey balance was also moved closer to neutral.

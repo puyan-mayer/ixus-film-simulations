@@ -88,12 +88,14 @@ makes the card image (macOS), and `tools/check-card-image.sh` checks it.
 
 ## Credits and licences
 
+You may use, change and share this project, also commercially. If you share it, keep the credits, use the same licences and offer the source code. Your photos belong to you, the licences do not apply to them.
+
 - [CHDK](https://chdk.fandom.com/wiki/CHDK) by its many authors, GPL 2
 - [CHDK film simulation](https://github.com/younes-mahfoudi/chdk-film-simulation) by Younes Mahfoudi: camera module GPL 2, PC tools GPL 3
 - Film data from [spektrafilm](https://github.com/andreavolpato/spektrafilm) by Andrea Volpato, CC BY-SA 4.0
 
-Accordingly: camera program (`firmware/`, `tools/`, the binaries in `card/`) GPL 2, `films/*.sh` and `films/*.py` GPL 3, film profiles (`*.FLM`, `films/*.json`) CC BY-SA 4.0. Full texts are in `licenses/`. The black-and-white film uses a generic curve, not data from one product.
+Accordingly: camera program (`firmware/`, `tools/`, the binaries in `card/`) GPL 2, `films/*.sh` and `films/*.py` GPL 3, film profiles (`*.FLM`, `films/*.json`) CC BY-SA 4.0. Full texts are in `licenses/`, and on every card in `FOTOS/CHDK/LICENSES/`. The black-and-white film uses a generic curve, not data from one product.
 
-What was changed in the profiles: the published film data was converted into tables for this camera's sensor. For Kodachrome 64 and Vision3 250D, the grey balance was also moved closer to neutral.
+What was changed in the profiles (by Puyan Mayer, 2026): the published film data was converted into tables for this camera's sensor. For Kodachrome 64 and Vision3 250D, the grey balance was also moved closer to neutral.
 
 This is an independent hobby project, not connected with Canon, Kodak or Fujifilm. The names only describe which film a look is based on.
