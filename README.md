@@ -1,11 +1,11 @@
-# FilmCam
+# IXUS Film Simulations
 
-Eleven film looks, grain and bloom for the **Canon IXUS 85 IS / PowerShot SD770 IS**, inside the camera's own menu.
+Free film simulations for the **Canon IXUS 85 IS / PowerShot SD770 IS**: eleven film looks, grain and bloom inside the camera's own menu.
 Every photo is saved twice: as a developed JPG and as an untouched RAW file (DNG).
 
-FilmCam runs from the memory card. It writes nothing into the camera's own memory. Put in another card and you have the original camera again.
+The software runs from the memory card. It writes nothing into the camera's own memory. Put in another card and you have the original camera again.
 
-[Deutsche Anleitung](README.de.md) · [Animated guide](https://puyan.de/filmcam/)
+[Deutsche Anleitung](README.de.md) · [Animated guide](https://puyan.de/ixus-film-simulations/)
 
 > Sample images coming soon.
 
@@ -15,11 +15,11 @@ You need the camera, an SD or SDHC card with 4 to 32 GB, and a computer with a c
 
 1. **Check the camera.** The front must say IXUS 85 IS or PowerShot SD770 IS. Other models do not work.
 2. **Copy everything off the card.** The next steps erase it completely.
-3. **Download the card file** from the [latest release](https://github.com/puyan-mayer/filmcam-ixus85/releases/latest). Do not unpack it.
-   - 4 or 8 GB card: `filmcam-ixus85-4gb.img.xz`
-   - 16 or 32 GB card: `filmcam-ixus85-16gb.img.xz`
+3. **Download the card file** from the [latest release](https://github.com/puyan-mayer/ixus-film-simulations/releases/latest). Do not unpack it.
+   - 4 or 8 GB card: `ixus85-film-simulations-4gb.img.xz`
+   - 16 or 32 GB card: `ixus85-film-simulations-16gb.img.xz`
 4. **Write it to the card** with the free [balenaEtcher](https://etcher.balena.io/): **Flash from file** (the download), **Select target** (the SD card), **Flash!** Make sure the drive you pick is really the SD card. If Windows offers to format the card afterwards, click Cancel.
-5. **Slide the lock on the card down to Lock.** The camera only starts FilmCam from a locked card. It can still save photos.
+5. **Slide the lock on the card down to Lock.** The camera only starts the film simulations from a locked card. It can still save photos.
 6. **Insert the card and switch the camera on.** Set the mode switch to taking photos, press FUNC./SET and choose **Manual** instead of Auto, because Auto hides the colour settings. The name of the film then appears at the top of the screen.
 7. **Press FUNC./SET** and go once through the three entries:
    - Film, where My Colors used to be
@@ -50,16 +50,16 @@ With My Colors off you get Canon's normal picture. The icons are drawn for this 
 ## If something goes wrong
 
 - **The camera says the card is locked:** the start file is missing or damaged. Repeat steps 3 to 5.
-- **The camera switches off or blinks at start:** it probably has another firmware. FilmCam is made for 1.00A and also accepts 1.00B. To check: slide the lock up, switch to playback, hold FUNC./SET and press DISP.
+- **The camera switches off or blinks at start:** it probably has another firmware. The software is made for 1.00A and also accepts 1.00B. To check: slide the lock up, switch to playback, hold FUNC./SET and press DISP.
 - **No film names in the menu:** the camera is in Auto mode. Films are also not available for video.
-- **Do not format the card in the camera.** That removes FilmCam. Use the camera's erase function to delete photos.
-- **Using the camera without FilmCam:** use another card. With the lock slid up, this card also starts the normal camera, but only the 64 MB of `START` are available for photos.
+- **Do not format the card in the camera.** That removes the film simulations. Use the camera's erase function to delete photos.
+- **Using the camera without the film simulations:** use another card. With the lock slid up, this card also starts the normal camera, but only the 64 MB of `START` are available for photos.
 
-FilmCam has so far been tested on one camera, with firmware 1.00A. You use it at your own risk, without warranty.
+The software has so far been tested on one camera, with firmware 1.00A. You use it at your own risk, without warranty.
 
 ## Build it yourself
 
-FilmCam is a patch for [CHDK](https://github.com/strobecat/chdk). The exact version is in `firmware/CHDK-COMMIT`.
+This is a patch for [CHDK](https://github.com/strobecat/chdk). The exact version is in `firmware/CHDK-COMMIT`. Inside the source the project still has its working title, FilmCam.
 
 ```bash
 firmware/build.sh
@@ -74,7 +74,7 @@ films/make-profiles.sh
 calculates the film profiles again (only needed to change a film).
 
 ```bash
-tools/make-card-image.sh 3800000000 filmcam-ixus85-4gb.img.xz
+tools/make-card-image.sh 3800000000 ixus85-film-simulations-4gb.img.xz
 ```
 
 makes the card image (macOS), and `tools/check-card-image.sh` checks it.
