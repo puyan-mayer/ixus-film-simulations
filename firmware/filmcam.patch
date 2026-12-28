@@ -100,12 +100,12 @@ index fdc3457..92cdbdd 100644
      conf.script_allow_lua_native_calls = 1;
 diff --git a/core/filmcam.c b/core/filmcam.c
 new file mode 100644
-index 0000000..d66e6ee
+index 0000000..843ad54
 --- /dev/null
 +++ b/core/filmcam.c
-@@ -0,0 +1,288 @@
+@@ -0,0 +1,351 @@
 +// FilmCam: Canon's own "My Colors" setting selects the film look.
-+// Included by gui_osd.c. Nothing here is saved to the card: Canon remembers its own setting.
++// Included by gui_osd.c. Canon remembers its own setting; only grain and bloom are kept in a small file, see filmcam_remember.
 +
 +#define FILMCAM_SETTLE_MS   1500    // wait this long after a shot before giving Canon its setting back
 +#define FILMCAM_TEXT_LEN    24
@@ -149,21 +149,80 @@ index 0000000..d66e6ee
 +}
 +
 +// Two entries of Canon's FUNC menu that a RAW camera does not need, compression and metering, select grain and bloom.
-+// Canon keeps the selected entry (0..2) in a table of its own, saves it at power-off, and copies it to the property the
-+// camera works with. Only that copy is set back here : always the best JPEG, always evaluative metering.
-+#define CANON_ENTRY_QUALITY     (*(volatile unsigned char*)0xBA015)     // 0xB9F60 + 0xB4 + 1
-+#define CANON_ENTRY_METERING    (*(volatile unsigned char*)0xBA055)     // 0xB9F60 + 0xF4 + 1
++// Canon keeps the selected entry (0..2) in a table of its own and copies it to the property the camera works with.
++// Only that copy is set back here : always the best JPEG, always evaluative metering.
++// The table, 4 bytes each : list of rules (depends on the mode), selected entry, -, flags. Firmware 1.00a
++#define CANON_ENTRY(i)      ((volatile unsigned char*)((i) ? 0xBA054 : 0xBA014))    // 0xB9F60 + 0xB4 or 0xF4
++#define CANON_ENTRY_CHOSEN  2                               // flag : chosen by the user since the mode was entered
++#define FILMCAM_KEEP_FILE   "A/CHDK/FILMCAM.CFG"            // two digits, grain and bloom
++
++static int filmcam_keep[2] = { -1, -1 };                    // entry for grain and bloom, -1 = not known yet
++
++static int filmcam_entry(int i)
++{
++    return filmcam_keep[i] >= 0 ? filmcam_keep[i] : CANON_ENTRY(i)[1];
++}
 +
 +static int filmcam_grain(void)      // 0 off, 2 normal, 3 strong
 +{
-+    int e = CANON_ENTRY_QUALITY;
++    int e = filmcam_entry(0);
 +    return e == 0 ? 0 : e == 2 ? 3 : 2;
 +}
 +
 +static int filmcam_bloom(void)   // 0 off, 1 normal, 2 strong
 +{
-+    int e = CANON_ENTRY_METERING;
++    int e = filmcam_entry(1);
 +    return e <= 2 ? e : 0;
++}
++
++// Canon does not remember everything: spot metering (strong bloom) is gone at power-off and when the mode changes. So the
++// last choice is kept on the card and put back whenever Canon has loaded something else. Called regularly from spytask.
++static void filmcam_remember(void)
++{
++    static int loaded = 0, unsaved = 0, tick = 0, other[2];
++    int i;
++
++    if (!loaded)
++    {
++        char t[2];
++        FILE *f = fopen(FILMCAM_KEEP_FILE, "rb");
++        loaded = 1;
++        if (f)
++        {
++            if (fread(t, 1, 2, f) == 2)
++                for (i = 0; i < 2; i++) if (t[i] >= '0' && t[i] <= '2') filmcam_keep[i] = t[i] - '0';
++            fclose(f);
++        }
++    }
++    for (i = 0; i < 2; i++)
++    {
++        volatile unsigned char *e = CANON_ENTRY(i);
++        int v = e[1];
++        if (e[0] != i || v > 2) continue;                   // this mode does not have the menu entry (rules 0 and 1)
++        if (v == filmcam_keep[i]) { other[i] = 0; continue; }
++        if (filmcam_keep[i] < 0 || (e[3] & CANON_ENTRY_CHOSEN))
++        {
++            filmcam_keep[i] = v;
++            unsaved = 1;
++            tick = get_tick_count();
++        }
++        else if (++other[i] > 1)                            // twice : Canon sets the flag right after the entry
++        {
++            e[1] = filmcam_keep[i];
++            other[i] = 0;
++        }
++    }
++    // when the menu is closed, or after a second in case the camera is switched off from there
++    if (unsaved && filmcam_keep[0] >= 0 && filmcam_keep[1] >= 0
++        && (canon_menu_active == (int)&canon_menu_active-4 || get_tick_count() - tick > 1000))
++    {
++        char t[2];
++        FILE *f = fopen(FILMCAM_KEEP_FILE, "wb");
++        unsaved = 0;
++        t[0] = '0' + filmcam_keep[0];
++        t[1] = '0' + filmcam_keep[1];
++        if (f) { fwrite(t, 1, 2, f); fclose(f); }
++    }
 +}
 +
 +static void filmcam_settings(void)
@@ -344,7 +403,11 @@ index 0000000..d66e6ee
 +void filmcam_idle(void)
 +{
 +    filmcam_menu(camera_info.state.mode_rec);
-+    if (camera_info.state.mode_rec && !shooting_in_progress()) filmcam_settings();
++    if (camera_info.state.mode_rec && !shooting_in_progress())
++    {
++        filmcam_remember();
++        filmcam_settings();
++    }
 +    if (!filmcam_held && !filmcam_log_pending) return;
 +    if (shooting_in_progress() || get_tick_count() - filmcam_tick < FILMCAM_SETTLE_MS) return;
 +
@@ -1103,7 +1166,7 @@ index 4106faf..d2d4484 100644
      raw_closefile(fd);
 diff --git a/modules/film.c b/modules/film.c
 new file mode 100644
-index 0000000..ed5b81c
+index 0000000..f626d86
 --- /dev/null
 +++ b/modules/film.c
 @@ -0,0 +1,359 @@
@@ -1256,7 +1319,7 @@ index 0000000..ed5b81c
 +                                            camera_sensor.raw_rows, camera_sensor.white_level, cfa)) return 0;
 +    if (!fast.noise)
 +    {
-+        fast.noise = malloc(FILM_NOISE_N * 3 * 2);
++        fast.noise = malloc(FILM_NOISE_N * 2);
 +        if (!fast.noise) return 0;
 +        film_fast_noise(&fast);
 +    }
@@ -1501,10 +1564,10 @@ index 0000000..d4f08b3
 +#endif
 diff --git a/modules/film_core.h b/modules/film_core.h
 new file mode 100644
-index 0000000..e977b07
+index 0000000..fd80b1a
 --- /dev/null
 +++ b/modules/film_core.h
-@@ -0,0 +1,943 @@
+@@ -0,0 +1,962 @@
 +/*
 + * film_core.h - simulation de pellicule sur le RAW (CHDK, compacts Canon)
 + *
@@ -1822,18 +1885,27 @@ index 0000000..e977b07
 + * colour; every pixel gets the film's tone curve (its response to grey) plus the colour correction
 + * of its 4x4 block. Detail therefore stays at full resolution. Grain comes from a noise table. */
 +#ifndef FILM_GRAIN_NORMAL
-+#define FILM_GRAIN_NORMAL 3             /* 2 = as in the profile */
-+#define FILM_GRAIN_STRONG 5
++#define FILM_GRAIN_NORMAL 4
++#define FILM_GRAIN_STRONG 7
++#endif
++#ifndef FILM_CLUMP
++#define FILM_CLUMP 3                    /* size of the clumps, their share, softness of it all */
++#define FILM_CLUMP_K 2
++#define FILM_SOFT 2
 +#endif
 +#define FILM_TONE_N (4096 + 1024)       /* the bloom may reach beyond white */
-+#define FILM_NOISE_W 2048               /* a tile of clumps : triplets per row, for 2x2 pixels each. A row starts at 0..2046 */
-+#define FILM_NOISE_K 8                  /* rows; the first one follows once more, because rows run on into the next */
-+#define FILM_NOISE_N (FILM_NOISE_W * (FILM_NOISE_K + 1))
++/* The grain is one endless line of FILM_NOISE_L values, one per pixel, and a line of the picture starts FILM_NOISE_S values
++ * after the one above. Neighbours across, down and around the end all fit together, so there is no edge anywhere, and the
++ * same spot only comes back some 220 pixels further, diagonally. The first values follow once more at the end, for 4 lines. */
++#define FILM_NOISE_L 46002
++#define FILM_NOISE_S 1990               /* even, and has only the factor 2 in common with FILM_NOISE_L */
++#define FILM_NOISE_N (FILM_NOISE_L + 3 * FILM_NOISE_S + 4096)
++#define FILM_NOISE_TOP 6500             /* no speck stands out, or the eye would find it again further on */
 +
 +typedef struct {
 +    unsigned short *tone[3];            /* FILM_TONE_N each : RAW level -> film output for grey, + 4 * black */
 +    unsigned short *shape;              /* FILM_TONE_N : RAW level -> table coordinate (Q8) */
-+    short          *noise;              /* FILM_NOISE_N x 3, half scale */
++    short          *noise;              /* FILM_NOISE_N */
 +    unsigned short  rel[256];           /* strength of the grain compared with the brightness (Q12), see FILM_GRAIN_AMP */
 +    int             fine;               /* 1 = black and white film */
 +} film_fast;
@@ -1844,40 +1916,52 @@ index 0000000..e977b07
 +        && cfa[0] == 0 && cfa[1] == 1 && cfa[2] == 2 && cfa[3] == 3;
 +}
 +
++/* (1 2 1) / 4 along (step 1) or down (step FILM_NOISE_S) the endless line */
++static void film_noise_blur(short *z, int step, int times)
++{
++    const int ring = step == 1 ? 1 : 2, n = FILM_NOISE_L / ring;     /* an even step meets every second value only */
++    int r, k;
++    while (times--)
++        for (r = 0; r < ring; r++) {
++            int i = r, first = z[r], prev = z[r >= step ? r - step : r - step + FILM_NOISE_L];
++            for (k = 0; k < n; k++) {
++                int cur = z[i], j = i + step;
++                if (j >= FILM_NOISE_L) j -= FILM_NOISE_L;
++                z[i] = (prev + 2 * cur + (k < n - 1 ? z[j] : first) + 2) >> 2;
++                prev = cur;
++                i = j;
++            }
++        }
++}
++
++/* Soft clumps of different size, as in film : large ones first, fine ones on top, then everything a little blurred */
 +static void film_fast_noise(film_fast *t)
 +{
 +    unsigned st = 0x2545F491;
-+    int i, m;
-+    for (i = 0; i < FILM_NOISE_N; i++) {
-+        int u, v;
++    short *z = t->noise;
++    int i, u, v;
++    for (i = 0; i < FILM_NOISE_L; i++) {
 +        st = film_xs32(st); u = (int)(st >> 17);
 +        st = film_xs32(st); v = (int)(st >> 17);
-+        for (m = 0; m < 3; m++) t->noise[3 * i + m] = (u + v - 32767) >> 1;     /* the same for all colours */
++        z[i] = (u + v - 32767) >> 1;
 +    }
-+    /* Single specks would vanish as soon as the picture is not seen at full size : blurred to grains of about 2 cells,
-+       (1 2 1) / 4 along and across, and as strong as before. The tile goes on where it ends. */
-+    {
-+        const int N = 3 * FILM_NOISE_W * FILM_NOISE_K, W = 3 * FILM_NOISE_W;
-+        short *z = t->noise;
-+        for (i = N; i < N + W; i++) z[i] = z[i - N];
-+        for (m = 0; m < 3; m++) {
-+            int prev = z[N - 3 + m], cur, first = z[m];
-+            for (i = m; i < N; i += 3) {
-+                cur = z[i];
-+                z[i] = (prev + 2 * cur + (i + 3 < N ? z[i + 3] : first)) >> 2;
-+                prev = cur;
-+            }
-+        }
-+        for (m = 0; m < W; m++) {
-+            int prev = z[N - W + m], cur, first = z[m];
-+            for (i = m; i < N; i += W) {
-+                cur = z[i];
-+                z[i] = film_clip((prev + 2 * cur + (i + W < N ? z[i + W] : first)) * 2 / 3, -32767, 32767);
-+                prev = cur;
-+            }
-+        }
-+        for (i = N; i < N + W; i++) z[i] = z[i - N];
++    film_noise_blur(z, 1, FILM_CLUMP);
++    film_noise_blur(z, FILM_NOISE_S, FILM_CLUMP);
++    for (i = 0; i < FILM_NOISE_L; i++) {
++        st = film_xs32(st); u = (int)(st >> 17);
++        st = film_xs32(st); v = (int)(st >> 17);
++        z[i] = film_clip(z[i] * FILM_CLUMP_K + ((u + v - 32767) >> 1), -32767, 32767);
 +    }
++    film_noise_blur(z, 1, FILM_SOFT);
++    film_noise_blur(z, FILM_NOISE_S, FILM_SOFT);
++    for (i = 0; i < FILM_NOISE_L; i++) z[i] = film_clip(z[i], -FILM_NOISE_TOP, FILM_NOISE_TOP);
++    for (i = FILM_NOISE_L; i < FILM_NOISE_N; i++) z[i] = z[i - FILM_NOISE_L];
++}
++
++/* where the grain of the 4 lines number row starts : even, below FILM_NOISE_L */
++FILM_INLINE int film_noise_at(int row)
++{
++    return (int)((unsigned)row * (4 * FILM_NOISE_S) % FILM_NOISE_L);
 +}
 +
 +/* Grain is black and white : red, green and blue change by the same percentage, so that no colour can appear,
@@ -2139,12 +2223,10 @@ index 0000000..e977b07
 +    const int n = p->n;
 +    const unsigned short *t0 = t->tone[0] + black, *t1 = t->tone[1] + black, *t2 = t->tone[2] + black;
 +    const int gs = 16, gm = grain == 1 ? 1 : grain == 3 ? FILM_GRAIN_STRONG : FILM_GRAIN_NORMAL;
-+    const unsigned r1 = film_xs32(seed | 1u), r2 = film_xs32(r1);
-+    const short *nz = t->noise + 3 * ((r1 >> 9) & 2047), *nz2 = t->noise + 3 * ((r2 >> 9) & 2047);
++    const short *nz = t->noise + ((film_xs32(seed | 1u) >> 9) & 8190) + x0;
 +    unsigned short *s = (unsigned short *)raw + x0 / 4 * 3;
 +    int x, k;
 +    len >>= 1;
-+    nz += x0 / 4 * 6; nz2 += x0 / 4 * 6;
 +
 +    for (x = x0; x < x1; x += 4, s += 3) {
 +        int R[4], G[4], H[4], B[4], r[4], g[4], b[4];
@@ -2164,15 +2246,15 @@ index 0000000..e977b07
 +        d0 = o[0] - t0[mr] + 2; d1 = o[1] - t1[mg] + 2; d2 = o[2] - t2[mb] + 2;
 +        if (grain) FILM_GRAIN_AMP(o[0], o[1], o[2], gm);
 +        for (k = 0; k < 4; k++) {
-+            const short *q = k < 2 ? nz + 3 * k : nz2 + 3 * k - 6;
++            const int q = nz[(k & 1) * 2 + (k >> 1) * 2 * FILM_NOISE_S];
 +            int v, det = (G[k] - H[k]) >> 1;
-+            if (R[k] > black) { v = ((t0[r[k]] + d0 + ((q[0] * a0) >> gs)) >> 2) + black; R[k] = FILM_12(v); }
-+            v = ((t1[g[k]] + d1 + ((q[1] * a1) >> gs)) >> 2) + black;
++            if (R[k] > black) { v = ((t0[r[k]] + d0 + ((q * a0) >> gs)) >> 2) + black; R[k] = FILM_12(v); }
++            v = ((t1[g[k]] + d1 + ((q * a1) >> gs)) >> 2) + black;
 +            if (G[k] > black) { int e = v + det; G[k] = FILM_12(e); }
 +            if (H[k] > black) { int e = v - det; H[k] = FILM_12(e); }
-+            if (B[k] > black) { v = ((t2[b[k]] + d2 + ((q[2] * a2) >> gs)) >> 2) + black; B[k] = FILM_12(v); }
++            if (B[k] > black) { v = ((t2[b[k]] + d2 + ((q * a2) >> gs)) >> 2) + black; B[k] = FILM_12(v); }
 +        }
-+        nz += 6; nz2 += 6;
++        nz += 4;
 +        FILM_PUT(s, R[0], G[0], R[1], G[1]);
 +        FILM_PUT(s + len, H[0], B[0], H[1], B[1]);
 +        FILM_PUT(s + 2 * len, R[2], G[2], R[3], G[3]);
@@ -2200,10 +2282,7 @@ index 0000000..e977b07
 +static void film_lines4_coarse(unsigned char *raw, int len, int x0, int x1, const film_profile *p,
 +                             const film_fast *t, int grain, int row, const unsigned short *bloom)
 +{
-+    /* the tile moves sideways at random each time it has been used up */
-+    const unsigned r1 = film_xs32((unsigned)(row / (FILM_NOISE_K / 2) + 1) * 0x9E3779B9u);
-+    const int *nz = (const int *)(t->noise + 3 * (((r1 >> 9) & 2046) + row % (FILM_NOISE_K / 2) * 2 * FILM_NOISE_W) + x0 / 4 * 6);
-+    const int *nz2 = nz + 3 * FILM_NOISE_W / 2;
++    const int *nz = (const int *)(t->noise + film_noise_at(row) + x0);      /* two pixels at a time */
 +    const int gm = grain == 0 ? 0 : grain == 1 ? 1 : grain == 3 ? FILM_GRAIN_STRONG : FILM_GRAIN_NORMAL;
 +    unsigned short *s = (unsigned short *)raw + x0 / 4 * 3, *send = (unsigned short *)raw + x1 / 4 * 3;
 +    const int n = p->n, sr = n * n * 6, sg = n * 6;
@@ -2272,37 +2351,40 @@ index 0000000..e977b07
 +            t0 = (const unsigned short *)((const char *)t0 + bloom[0]);
 +            t1 = (const unsigned short *)((const char *)t1 + bloom[1]);
 +            t2 = (const unsigned short *)((const char *)t2 + bloom[2]);
-+            /* n0 : R,G  n1 : B,R  n2 : G,B of the noise ; two squares */
++            /* n0, n1 : grain of 4 pixels of one line */
 +#define FILM_OUT(q, x0, x1, x2, x3)                                         \
 +            { unsigned h; clip |= x0 | x1 | x2 | x3;                        \
 +              h = (x0 >> 2) << 4; (q)[0] = h | (x1 >> 10);                  \
 +              h = (x1 >> 2) << 8; (q)[1] = h | (x2 >> 6);                   \
 +              h = (x2 >> 2) << 12; (q)[2] = h | (x3 >> 2); }
-+#define FILM_PAIR(k, i, nzp)                                                   \
++#define FILM_PAIR(k, i)                                                   \
 +            {                                                               \
-+                int n0 = nzp[3 * i / 4], n1 = nzp[3 * i / 4 + 1], n2 = nzp[3 * i / 4 + 2], e, f, x0, x1, x2, x3; \
++                const int *g = nz + (k) * (FILM_NOISE_S / 2) + i / 2; \
++                int n0 = g[0], n1 = g[1], e, f, x0, x1, x2, x3; \
 +                unsigned short *q = (unsigned short *)((char *)(s + 3 * i / 4) + (k) * len); \
 +                FILM_MLAL(e, a0, n0, d0); FILM_MLAH(f, a0, n1, d0);         \
 +                x0 = FILM_AT(t0, px[k][i + 0]) + e; x2 = FILM_AT(t0, px[k][i + 2]) + f; \
-+                FILM_MLAH(e, a1, n0, d1); FILM_MLAL(f, a1, n2, d1);         \
++                FILM_MLAH(e, a1, n0, d1); FILM_MLAH(f, a1, n1, d1);         \
 +                x1 = FILM_AT(t1, px[k][i + 1]) + e; x3 = FILM_AT(t1, px[k][i + 3]) + f; \
 +                FILM_CLIP4 FILM_OUT(q, x0, x1, x2, x3)                      \
 +                q = (unsigned short *)((char *)q + len);                    \
++                n0 = g[FILM_NOISE_S / 2]; n1 = g[FILM_NOISE_S / 2 + 1];     \
++                FILM_MLAL(e, a1, n0, d1); FILM_MLAL(f, a1, n1, d1);         \
 +                x0 = FILM_AT(t1, px[k + 1][i + 0]) + e; x2 = FILM_AT(t1, px[k + 1][i + 2]) + f; \
-+                FILM_MLAL(e, a2, n1, d2); FILM_MLAH(f, a2, n2, d2);         \
++                FILM_MLAH(e, a2, n0, d2); FILM_MLAH(f, a2, n1, d2);         \
 +                x1 = FILM_AT(t2, px[k + 1][i + 1]) + e; x3 = FILM_AT(t2, px[k + 1][i + 3]) + f; \
 +                FILM_CLIP4 FILM_OUT(q, x0, x1, x2, x3)                      \
 +            }
 +#define FILM_CLIP4
-+            FILM_PAIR(0, 0, nz) FILM_PAIR(2, 0, nz2) FILM_PAIR(0, 4, nz) FILM_PAIR(2, 4, nz2)
++            FILM_PAIR(0, 0) FILM_PAIR(2, 0) FILM_PAIR(0, 4) FILM_PAIR(2, 4)
 +#undef FILM_CLIP4
 +#define FILM_CLIP1(x) if ((unsigned)x > 16383) x = x < 0 ? 0 : 16383;
 +#define FILM_CLIP4 FILM_CLIP1(x0) FILM_CLIP1(x1) FILM_CLIP1(x2) FILM_CLIP1(x3)
 +            if ((unsigned)clip > 16383) {       /* something black or burnt out : once more, with limits */
-+                FILM_PAIR(0, 0, nz) FILM_PAIR(2, 0, nz2) FILM_PAIR(0, 4, nz) FILM_PAIR(2, 4, nz2)
++                FILM_PAIR(0, 0) FILM_PAIR(2, 0) FILM_PAIR(0, 4) FILM_PAIR(2, 4)
 +            }
 +        }
-+        nz += 6; nz2 += 6; bloom += 6;
++        nz += 4; bloom += 6;
 +    }
 +}
 +#undef FILM_CLIP1
@@ -2316,10 +2398,7 @@ index 0000000..e977b07
 +static void film_lines4_fine(unsigned char *raw, int len, int x0, int x1, const film_profile *p,
 +                             const film_fast *t, int grain, int row, const unsigned short *bloom)
 +{
-+    /* the tile moves sideways at random each time it has been used up */
-+    const unsigned r1 = film_xs32((unsigned)(row / (FILM_NOISE_K / 2) + 1) * 0x9E3779B9u);
-+    const int *nz = (const int *)(t->noise + 3 * (((r1 >> 9) & 2046) + row % (FILM_NOISE_K / 2) * 2 * FILM_NOISE_W) + x0 / 4 * 6);
-+    const int *nz2 = nz + 3 * FILM_NOISE_W / 2;
++    const int *nz = (const int *)(t->noise + film_noise_at(row) + x0);      /* two pixels at a time */
 +    const int gm = grain == 0 ? 0 : grain == 1 ? 1 : grain == 3 ? FILM_GRAIN_STRONG : FILM_GRAIN_NORMAL;
 +    unsigned short *s = (unsigned short *)raw + x0 / 4 * 3, *send = (unsigned short *)raw + x1 / 4 * 3;
 +    const int n = p->n, sr = n * n * 6, sg = n * 6;
@@ -2386,37 +2465,40 @@ index 0000000..e977b07
 +            t0 = (const unsigned short *)((const char *)t0 + bloom[0]);
 +            t1 = (const unsigned short *)((const char *)t1 + bloom[1]);
 +            t2 = (const unsigned short *)((const char *)t2 + bloom[2]);
-+            /* n0 : R,G  n1 : B,R  n2 : G,B of the noise ; two squares */
++            /* n0, n1 : grain of 4 pixels of one line */
 +#define FILM_OUT(q, x0, x1, x2, x3)                                         \
 +            { unsigned h; clip |= x0 | x1 | x2 | x3;                        \
 +              h = (x0 >> 2) << 4; (q)[0] = h | (x1 >> 10);                  \
 +              h = (x1 >> 2) << 8; (q)[1] = h | (x2 >> 6);                   \
 +              h = (x2 >> 2) << 12; (q)[2] = h | (x3 >> 2); }
-+#define FILM_PAIR(k, nzp)                                                   \
++#define FILM_PAIR(k)                                                   \
 +            {                                                               \
-+                int n0 = nzp[0], n1 = nzp[1], n2 = nzp[2], e, f, x0, x1, x2, x3; \
++                const int *g = nz + (k) * (FILM_NOISE_S / 2); \
++                int n0 = g[0], n1 = g[1], e, f, x0, x1, x2, x3; \
 +                unsigned short *q = (unsigned short *)((char *)s + (k) * len); \
 +                FILM_MLAL(e, a0, n0, d0); FILM_MLAH(f, a0, n1, d0);         \
 +                x0 = FILM_AT(t0, px[k][0]) + e; x2 = FILM_AT(t0, px[k][2]) + f; \
-+                FILM_MLAH(e, a1, n0, d1); FILM_MLAL(f, a1, n2, d1);         \
++                FILM_MLAH(e, a1, n0, d1); FILM_MLAH(f, a1, n1, d1);         \
 +                x1 = FILM_AT(t1, px[k][1]) + e; x3 = FILM_AT(t1, px[k][3]) + f; \
 +                FILM_CLIP4 FILM_OUT(q, x0, x1, x2, x3)                      \
 +                q = (unsigned short *)((char *)q + len);                    \
++                n0 = g[FILM_NOISE_S / 2]; n1 = g[FILM_NOISE_S / 2 + 1];     \
++                FILM_MLAL(e, a1, n0, d1); FILM_MLAL(f, a1, n1, d1);         \
 +                x0 = FILM_AT(t1, px[k + 1][0]) + e; x2 = FILM_AT(t1, px[k + 1][2]) + f; \
-+                FILM_MLAL(e, a2, n1, d2); FILM_MLAH(f, a2, n2, d2);         \
++                FILM_MLAH(e, a2, n0, d2); FILM_MLAH(f, a2, n1, d2);         \
 +                x1 = FILM_AT(t2, px[k + 1][1]) + e; x3 = FILM_AT(t2, px[k + 1][3]) + f; \
 +                FILM_CLIP4 FILM_OUT(q, x0, x1, x2, x3)                      \
 +            }
 +#define FILM_CLIP4
-+            FILM_PAIR(0, nz) FILM_PAIR(2, nz2)
++            FILM_PAIR(0) FILM_PAIR(2)
 +#undef FILM_CLIP4
 +#define FILM_CLIP1(x) if ((unsigned)x > 16383) x = x < 0 ? 0 : 16383;
 +#define FILM_CLIP4 FILM_CLIP1(x0) FILM_CLIP1(x1) FILM_CLIP1(x2) FILM_CLIP1(x3)
 +            if ((unsigned)clip > 16383) {       /* something black or burnt out : once more, with limits */
-+                FILM_PAIR(0, nz) FILM_PAIR(2, nz2)
++                FILM_PAIR(0) FILM_PAIR(2)
 +            }
 +        }
-+        nz += 3; nz2 += 3; bloom += 3;
++        nz += 2; bloom += 3;
 +    }
 +}
 +#undef FILM_CLIP1
