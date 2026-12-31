@@ -9,6 +9,14 @@ The software runs from the memory card. It writes nothing into the camera's own 
 
 > Sample images coming soon.
 
+## What it does to a photo
+
+- **Soft highlights.** With a film selected, the camera exposes up to one stop less and brightens the picture again while developing. Bright areas roll off gently, like on film, instead of turning into hard white. The RAW file is that much darker, so raise the exposure by about one stop if you edit it.
+- **Red eyes.** After a flash the camera looks for red pupils and darkens them in the JPG. This adds one to three seconds.
+- **Settings in the file.** Film, grain and bloom are written into the JPG, in the metadata field "User Comment".
+
+With My Colors off, nothing of this happens.
+
 ## Set it up
 
 You need the camera, an SD or SDHC card with 4 to 32 GB, and a computer with a card reader.
@@ -25,7 +33,7 @@ You need the camera, an SD or SDHC card with 4 to 32 GB, and a computer with a c
    - Film, where My Colors used to be
    - Bloom (off, normal, strong), where light metering used to be
    - Grain (off, normal, strong), where compression used to be
-8. **Take a photo.** Developing takes about eight seconds. Wait until the film strip on the screen is gone before you switch off or take out the card.
+8. **Take a photo.** Developing takes about eight seconds, with flash up to twelve. Wait until the film strip on the screen is gone before you switch off or take out the card.
 
 Your photos are on the drive called `FOTOS`. Leave the small drive `START` alone, it holds the program.
 
@@ -53,6 +61,7 @@ With My Colors off you get Canon's normal picture. The icons are drawn for this 
 - **The camera switches off or blinks at start:** it probably has another firmware. The software is made for 1.00A and also accepts 1.00B. To check: slide the lock up, switch to playback, hold FUNC./SET and press DISP.
 - **No film names in the menu:** the camera is in Auto mode. Films are also not available for video.
 - **Do not format the card in the camera.** That removes the film simulations. Use the camera's erase function to delete photos.
+- **Coloured dots that are always in the same place:** single pixels of the sensor are worn out, which is common at this age. Write their positions in the RAW file into a text file `PIXEL.TXT` in the folder `CHDK` on `FOTOS`, one `x y` per line, up to 64. The camera then fills them from their neighbours when it develops a film.
 - **Using the camera without the film simulations:** use another card. With the lock slid up, this card also starts the normal camera, but only the 64 MB of `START` are available for photos.
 
 Tested on one camera, with firmware 1.00A. You use it at your own risk, without warranty.

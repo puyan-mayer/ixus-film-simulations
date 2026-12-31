@@ -100,12 +100,15 @@ index fdc3457..92cdbdd 100644
      conf.script_allow_lua_native_calls = 1;
 diff --git a/core/filmcam.c b/core/filmcam.c
 new file mode 100644
-index 0000000..843ad54
+index 0000000..6d6f6e8
 --- /dev/null
 +++ b/core/filmcam.c
-@@ -0,0 +1,351 @@
+@@ -0,0 +1,441 @@
 +// FilmCam: Canon's own "My Colors" setting selects the film look.
 +// Included by gui_osd.c. Canon remembers its own setting; only grain and bloom are kept in a small file, see filmcam_remember.
++
++#include "cache.h"
++#include "filmcam_exif.h"
 +
 +#define FILMCAM_SETTLE_MS   1500    // wait this long after a shot before giving Canon its setting back
 +#define FILMCAM_TEXT_LEN    24
@@ -133,12 +136,27 @@ index 0000000..843ad54
 +static volatile int filmcam_log_pending = 0;
 +static int filmcam_log_color = 0;
 +
++// Only spytask reads the list of films. A photo taken right after power-on comes from another task : it waits for the
++// complete list, in a half read one the films have other numbers
++static volatile int filmcam_ready = 0;
++static signed char filmcam_index[FILMCAM_COLORS];
++
++static void filmcam_films(void)
++{
++    static int tries = 0;
++    int i;
++    if (filmcam_ready) return;
++    if (libfilm->film_count() <= 0 && ++tries < 20) return;     // once more at the next call
++    for (i = 0; i < FILMCAM_COLORS; i++) filmcam_index[i] = filmcam_map[i] ? libfilm->film_find(filmcam_map[i]) : -1;
++    filmcam_ready = 1;
++}
++
 +static int filmcam_film(int color)
 +{
-+    static signed char cache[FILMCAM_COLORS];       // index + 2, 0 = not looked up yet
++    int i;
 +    if (color < 0 || color >= FILMCAM_COLORS || !filmcam_map[color]) return -1;
-+    if (!cache[color]) cache[color] = libfilm->film_find(filmcam_map[color]) + 2;
-+    return cache[color] - 2;
++    for (i = 0; !filmcam_ready && i < 300; i++) msleep(10);
++    return filmcam_ready ? filmcam_index[color] : -1;
 +}
 +
 +// Setting as the user sees it, also while a shot is being taken
@@ -252,12 +270,68 @@ index 0000000..843ad54
 +    conf.user_menu_enable = 0;
 +}
 +
++// ---- With a film the camera exposes one stop less, so that bright areas are not burnt out. The film module brings the
++// middle back and lets the highlights roll off. First by a lower ISO, which costs hardly any noise, the rest by a shorter
++// time. Canon has metered and worked out the power of the flash already, a flash picture gets darker in the same way.
++#define FILMCAM_DR          96      // 1/96 EV
++#define FILMCAM_SV_MIN      441     // Canon's own lowest ISO in automatic mode (market value, "80")
++#define FILMCAM_TV_MAX      1013    // 1/1500 s
++static short filmcam_dr_old[3], filmcam_dr_new[3];      // ISO difference, ISO, time
++static volatile int filmcam_dr_set = 0;
++static int filmcam_log_iso = 0, filmcam_log_tv = 0, filmcam_log_flash = 0;
++static const short filmcam_dr_prop[3] = { PROPCASE_DELTA_SV, PROPCASE_SV, PROPCASE_TV };
++
++// In a series Canon does not meter again : give it back its own values, unless there are new ones
++static void filmcam_dr_restore(void)
++{
++    int i;
++    if (!filmcam_dr_set) return;
++    filmcam_dr_set = 0;
++    for (i = 0; i < 3; i++) if (shooting_get_prop(filmcam_dr_prop[i]) != filmcam_dr_new[i]) return;
++    for (i = 0; i < 3; i++) shooting_set_prop(filmcam_dr_prop[i], filmcam_dr_old[i]);
++}
++
++static void filmcam_dr_begin(void)
++{
++    int i, iso, tv, a, b = 0, base = shooting_get_prop(PROPCASE_SV_MARKET);
++    for (i = 0; i < 3; i++) filmcam_dr_old[i] = shooting_get_prop(filmcam_dr_prop[i]);
++    iso = base + filmcam_dr_old[0];
++    tv = filmcam_dr_old[2];
++    filmcam_log_iso = iso; filmcam_log_tv = tv;
++    filmcam_log_flash = shooting_get_prop(PROPCASE_FLASH_FIRE);
++    a = iso - FILMCAM_SV_MIN;
++    if (a > FILMCAM_DR) a = FILMCAM_DR;
++    if (a < 0) a = 0;
++    if (!filmcam_log_flash)                             // the time does not change the light of the flash
++    {
++        b = FILMCAM_TV_MAX - tv;
++        if (b > FILMCAM_DR - a) b = FILMCAM_DR - a;
++        if (b < 0) b = 0;
++    }
++    conf.film_dr = a + b;
++    if (!conf.film_dr) return;
++    filmcam_dr_new[0] = filmcam_dr_old[0] - a;
++    filmcam_dr_new[1] = filmcam_dr_old[1] - a;
++    filmcam_dr_new[2] = tv + b;
++    for (i = 0; i < 3; i++) shooting_set_prop(filmcam_dr_prop[i], filmcam_dr_new[i]);
++    filmcam_dr_set = 1;
++}
++
++// A shutter button pressed down at once : 1 = Canon shall take the way on which the exposure can still be changed
++int filmcam_wants_dr(void)
++{
++    return !camera_info.state.mode_video && filmcam_film(filmcam_color()) >= 0;
++}
++
 +// Called from the capture task right before Canon copies the settings used for this shot
 +void filmcam_shot_begin(void)
 +{
 +    int color = filmcam_color();
 +    int film = filmcam_film(color);
 +
++    filmcam_dr_restore();
++    conf.film_dr = 0;
++    filmcam_log_iso = filmcam_log_tv = filmcam_log_flash = 0;
 +    conf.film_grain = filmcam_grain();
 +    conf.film_bloom = filmcam_bloom();
 +    filmcam_tick = get_tick_count();
@@ -278,6 +352,13 @@ index 0000000..843ad54
 +        conf.film_enable = 0;
 +        filmcam_held = 0;
 +    }
++}
++
++// The same, where the exposure has not been fixed yet
++void filmcam_shot_begin_dr(void)
++{
++    filmcam_shot_begin();
++    if (conf.film_enable) filmcam_dr_begin();
 +}
 +
 +// ---- progress display while a photo is being saved and developed
@@ -379,6 +460,8 @@ index 0000000..843ad54
 +// Called from spytask when the RAW data of a shot is ready
 +void filmcam_raw_begin(void)
 +{
++    if (!filmcam_dr_set) conf.film_dr = 0;                  // this shot was not exposed less
++    filmcam_dr_restore();
 +    disable_shutdown();                 // no automatic power-off until filmcam_raw_done
 +    filmcam_written = filmcam_developed = filmcam_write_ms = 0;
 +    filmcam_t0 = filmcam_bar_tick = get_tick_count();
@@ -390,6 +473,8 @@ index 0000000..843ad54
 +// Called from spytask when the RAW has been saved and the film applied
 +void filmcam_raw_done(void)
 +{
++    if (conf.film_enable && libfilm->film_last_ms() >= 0)       // the film is really in the picture
++        filmcam_note(get_target_file_num(), libfilm->film_name(conf.film_index), conf.film_grain, conf.film_bloom);
 +    filmcam_busy = 0;
 +    filmcam_total_ms = get_tick_count() - filmcam_t0;
 +    debug_led(0);
@@ -402,6 +487,8 @@ index 0000000..843ad54
 +// Called regularly from spytask
 +void filmcam_idle(void)
 +{
++    filmcam_films();
++    if (!filmcam_ready) return;
 +    filmcam_menu(camera_info.state.mode_rec);
 +    if (camera_info.state.mode_rec && !shooting_in_progress())
 +    {
@@ -423,12 +510,13 @@ index 0000000..843ad54
 +        FILE *f = fopen("A/CHDK/LOGS/FILM.LOG", "a");
 +        if (f)
 +        {
-+            char line[200];
-+            sprintf(line, "IMG_%04d color=%d film=%s ms=%d total=%d write=%d slow=%d screen=%d%d%d mem=%d grain=%d bloom=%d\n", (int)get_target_file_num(), filmcam_log_color,
++            char line[260];
++            sprintf(line, "IMG_%04d color=%d film=%s ms=%d total=%d write=%d slow=%d screen=%d%d%d mem=%d grain=%d bloom=%d eyes=%d dr=%d iso=%d tv=%d flash=%d index=%d\n", (int)get_target_file_num(), filmcam_log_color,
 +                    conf.film_enable ? filmcam_map[filmcam_log_color] : "-", conf.film_enable ? libfilm->film_last_ms() : 0,
 +                    filmcam_total_ms, filmcam_write_ms, conf.film_enable ? libfilm->film_was_slow() : 0,
 +                    filmcam_scr_display, filmcam_scr_muted, filmcam_scr_light, core_get_free_memory(),
-+                    conf.film_grain, conf.film_bloom);
++                    conf.film_grain, conf.film_bloom, conf.film_enable ? libfilm->film_red() : 0,
++                    conf.film_dr, filmcam_log_iso, filmcam_log_tv, filmcam_log_flash, conf.film_enable ? conf.film_index : -1);
 +            fwrite(line, 1, strlen(line), f);
 +            fclose(f);
 +        }
@@ -441,6 +529,8 @@ index 0000000..843ad54
 +    static int shown = -1;
 +    int film = -1;
 +
++    filmcam_films();
++    if (!filmcam_ready) return;
 +    if (camera_info.state.mode_rec && !camera_info.state.mode_video
 +        && canon_menu_active == (int)&canon_menu_active-4)
 +        film = filmcam_film(filmcam_color());
@@ -454,6 +544,87 @@ index 0000000..843ad54
 +    if (film >= 0)
 +        draw_string_justified(0, FONT_HEIGHT, libfilm->film_name(film), MAKE_COLOR(COLOR_BLACK, COLOR_WHITE),
 +                              0, camera_screen.width, TEXT_CENTER);
++}
+diff --git a/core/filmcam_exif.h b/core/filmcam_exif.h
+new file mode 100644
+index 0000000..4866573
+--- /dev/null
++++ b/core/filmcam_exif.h
+@@ -0,0 +1,75 @@
++// Writes the film settings into the JPEG: Canon leaves the EXIF field "UserComment" (264 bytes) empty in every photo.
++// The file keeps its size and nothing is moved. Anything unexpected = the photo stays as Canon made it.
++#define FILMCAM_COMMENT     264         // 8 bytes character code, then the text
++#define FILMCAM_NOTES       8           // photos on their way to the card, more than Canon can hold back
++
++static struct { int number; char text[120]; } filmcam_notes[FILMCAM_NOTES];     // number = file number + 1, 0 = free
++static int filmcam_note_next = 0;
++
++static unsigned exif16(const unsigned char *p) { return p[0] | p[1] << 8; }
++static unsigned exif32(const unsigned char *p) { return exif16(p) | exif16(p + 2) << 16; }
++
++// Value of a tag in one directory, 0 = not there. t = start of the TIFF part, n = its size
++static unsigned exif_find(const unsigned char *t, unsigned n, unsigned dir, unsigned tag, unsigned type, unsigned count)
++{
++    unsigned i, m;
++    if (dir < 8 || dir > n - 2) return 0;
++    m = exif16(t + dir);
++    if (m > 64 || dir + 2 + 12 * m > n) return 0;
++    for (i = 0, t += dir + 2; i < m; i++, t += 12)
++        if (exif16(t) == tag) return exif16(t + 2) == type && exif32(t + 4) == count ? exif32(t + 8) : 0;
++    return 0;
++}
++
++// The empty UserComment of a JPEG in memory, 0 = none
++static unsigned char *exif_comment(unsigned char *p, unsigned len)
++{
++    unsigned n, dir, at, i;
++    if (!p || len < 1024 || p[0] != 0xFF || p[1] != 0xD8 || p[2] != 0xFF || p[3] != 0xE1) return 0;
++    if (memcmp(p + 6, "Exif\0\0II*\0", 10)) return 0;
++    n = (p[4] << 8 | p[5]) - 8;                     // without the length itself and "Exif"
++    if (n > 65527 || n < 512) return 0;
++    if (n > len - 12) n = len - 12;
++    p += 12;
++    dir = exif_find(p, n, exif32(p + 4), 0x8769, 4, 1);
++    at = exif_find(p, n, dir, 0x9286, 7, FILMCAM_COMMENT);
++    if (!at || at > n - FILMCAM_COMMENT) return 0;
++    for (i = 0; i < FILMCAM_COMMENT; i++) if (p[at + i]) return 0;
++    return p + at;
++}
++
++// After the film calculation
++static void filmcam_note(int number, const char *film, int grain, int bloom)
++{
++    int i = filmcam_note_next;
++    filmcam_note_next = (i + 1) % FILMCAM_NOTES;
++    filmcam_notes[i].number = 0;
++    sprintf(filmcam_notes[i].text, "Film: %s, Grain: %s, Bloom: %s (IXUS Film Simulations)", film,
++            grain == 0 ? "Off" : grain == 3 ? "Strong" : "Normal", bloom == 0 ? "Off" : bloom == 2 ? "Strong" : "Normal");
++    filmcam_notes[i].number = number + 1;
++}
++
++// Before Canon opens the file. name = A/DCIM/104CANON/IMG_0318.JPG, p = first part of the file. 1 = written
++int filmcam_file(const char *name, unsigned char *p, unsigned len)
++{
++    int i, k, number = 0;
++    unsigned char *c;
++    for (i = 0; i < 20 && name[i]; i++) if (!memcmp(name + i, "IMG_", 4)) break;
++    if (i == 20 || !name[i] || memcmp(name + i + 8, ".JPG", 4)) return 0;
++    for (k = 4; k < 8; k++)
++    {
++        if (name[i + k] < '0' || name[i + k] > '9') return 0;
++        number = number * 10 + name[i + k] - '0';
++    }
++    for (k = 0; k < FILMCAM_NOTES && filmcam_notes[k].number != number + 1; k++) ;
++    if (k == FILMCAM_NOTES) return 0;
++    c = exif_comment(p, len);
++    if (c)
++    {
++        memcpy(c, "ASCII\0\0\0", 8);
++        memcpy(c + 8, filmcam_notes[k].text, strlen(filmcam_notes[k].text));
++        dcache_clean_all();                         // the card reads the memory itself
++    }
++    filmcam_notes[k].number = 0;
++    return c != 0;
 +}
 diff --git a/core/filmcam_icons.h b/core/filmcam_icons.h
 new file mode 100644
@@ -922,10 +1093,10 @@ index f9cda53..996cab9 100644
          module_tick_unloader();
  
 diff --git a/core/modules.c b/core/modules.c
-index 074039a..239f95f 100644
+index 074039a..e9c56e1 100644
 --- a/core/modules.c
 +++ b/core/modules.c
-@@ -471,6 +471,80 @@ libcurves_sym default_libcurves =
+@@ -471,6 +471,83 @@ libcurves_sym default_libcurves =
  // Library pointer
  libcurves_sym* libcurves = &default_libcurves;
  
@@ -988,6 +1159,8 @@ index 074039a..239f95f 100644
 +    return -1;
 +}
 +
++static int default_film_red() { return 0; }
++
 +libfilm_sym default_libfilm =
 +{
 +    { 0,0,0,0,0 },
@@ -998,7 +1171,8 @@ index 074039a..239f95f 100644
 +    default_film_begin,
 +    default_film_rows,
 +    default_film_find,
-+    default_film_last_ms
++    default_film_last_ms,
++    default_film_red
 +};
 +
 +libfilm_sym* libfilm = &default_libfilm;
@@ -1050,11 +1224,26 @@ index 38f94ed..cb680f4 100644
  #ifdef OPT_CURVES
      if (conf.curve_enable)
          libcurves->curve_apply();
+diff --git a/core/shooting.c b/core/shooting.c
+index a294aa7..b98801c 100644
+--- a/core/shooting.c
++++ b/core/shooting.c
+@@ -1654,6 +1654,10 @@ void shooting_bracketing(void)
+ // caller must save regs
+ int captseq_hack_override_active()
+ {
++#ifdef FILMCAM_DR_HOOK
++    extern int filmcam_wants_dr(void);
++    if (filmcam_wants_dr()) return 1;
++#endif
+     if (camera_info.state.state_kbd_script_run) {
+         if ( photo_param_put_off.tv96 != PHOTO_PARAM_TV_NONE || photo_param_put_off.sv96 )
+             return 1;
 diff --git a/include/conf.h b/include/conf.h
-index 13caea7..7260ea3 100644
+index 13caea7..5394d13 100644
 --- a/include/conf.h
 +++ b/include/conf.h
-@@ -480,6 +480,13 @@ typedef struct
+@@ -480,6 +480,14 @@ typedef struct
      int raw_ev_histo_ettr_pct;
      int raw_ev_histo_save_for_image;
  
@@ -1064,12 +1253,13 @@ index 13caea7..7260ea3 100644
 +    int film_grain;
 +    int film_vignette;
 +    int film_bloom;                         // 0 off, 1 normal, 2 strong (FilmCam)
++    int film_dr;                            // the RAW of this shot is exposed less, 1/96 EV (FilmCam)
 +
  } Conf;
  
  extern Conf conf;
 diff --git a/modules/Makefile b/modules/Makefile
-index fe9dcd7..4f34154 100644
+index fe9dcd7..64aa314 100644
 --- a/modules/Makefile
 +++ b/modules/Makefile
 @@ -15,7 +15,7 @@ FLTS=$Ofselect.flt $Oedgeovr.flt $Ocurves.flt $Ompopup.flt $Opalette.flt $Ogrids
@@ -1086,7 +1276,7 @@ index fe9dcd7..4f34154 100644
  	$(CC) $(CFLAGS) -nostdinc -c -o $@ $<
  
 +# FILM_FAST
-+$Ofilm.o: film.c film_core.h
++$Ofilm.o: film.c film_core.h film_redeye.h
 +	@echo $< '->' $@
 +	$(CC) $(CFLAGS) -marm -O2 -fschedule-insns2 -fsched-pressure -frename-registers -nostdinc -c -o $@ $<
 +
@@ -1166,10 +1356,10 @@ index 4106faf..d2d4484 100644
      raw_closefile(fd);
 diff --git a/modules/film.c b/modules/film.c
 new file mode 100644
-index 0000000..f626d86
+index 0000000..e1dac92
 --- /dev/null
 +++ b/modules/film.c
-@@ -0,0 +1,359 @@
+@@ -0,0 +1,457 @@
 +/*
 + * Module CHDK "Film" : simulation de pellicule (Kodak, Fuji...) dans l'appareil.
 + *
@@ -1184,12 +1374,15 @@ index 0000000..f626d86
 +#include "dirent.h"
 +#include "clock.h"
 +#include "cache.h"
++#include "math.h"
 +
 +#include "film.h"
 +#include "module_def.h"
 +extern void filmcam_progress(int what, int done);
 +#define FILM_PROGRESS(done) filmcam_progress(2, done)
 +#include "film_core.h"
++#include "film_redeye.h"
++#include "properties.h"
 +
 +#define MAX_FILMS 16
 +
@@ -1296,21 +1489,98 @@ index 0000000..f626d86
 +// The work is split in rows so that it can run while the RAW is still being written to the card:
 +// film_begin (loads files, spytask only), film_rows (any task), film_apply (whatever is left).
 +static film_fast fast;
++static unsigned short *lift_buf = 0;
 +static unsigned short *bloom_map = 0;                   // no memory for it = no bloom
 +static unsigned short bloom_line[BLOOM_LINE + 48];
 +static int bloom_on = 0;
 +static int fast_idx = -1;           // film the tone curves were made for
++static int fast_gain = 0;           // and exposure
 +static int row_next = -1;           // next group of 4 lines, -1 = not started
 +static int cfa[4];
 +static int slow_path = 0;
++static red_state red;               // red.n pupils to correct in this shot
++static int red_ms = 0, red_t0;
++
++#define RED_TIME    2500            // stop looking after that, what has been found so far is corrected
++
++static int red_stop(void) { return get_tick_count() - red_t0 > RED_TIME; }
++
++// Only after a flash. The RAW is still untouched here
++static void film_red_begin(const int *wb, int gain)
++{
++    short fired = 0;
++    red.n = 0;
++    red_ms = 0;
++    get_property_case(camera_info.props.flash_fire, &fired, sizeof(fired));
++    if (!fired) return;
++    red.raw = (unsigned char *)get_raw_image_addr();
++    red.len = camera_sensor.raw_rowlen;
++    red.w = camera_sensor.raw_rowpix / 2;
++    red.h = camera_sensor.raw_rows / 2;
++    red.black = prof.black;
++    red.wbr = wb[0]; red.wbb = wb[2];
++    red.gain = gain;
++    red.seen = malloc(RED_SEEN_SIZE(red.w, red.h));
++    if (!red.seen) return;
++    red_t0 = get_tick_count();
++    red_find(&red, red_stop);
++    red_ms = get_tick_count() - red_t0;
++    free(red.seen);
++    red.seen = 0;
++}
++
++// Pixels of this one camera that always shine : "x y" per line. No file = nothing to do.
++// 0 in the RAW is Canon's own mark for a broken pixel, it is then filled from its neighbours here and by Canon
++#define HOT_FILE    "A/CHDK/PIXEL.TXT"
++#define HOT_MAX     64
++static short hot_x[HOT_MAX], hot_y[HOT_MAX];
++static int hot_n = -1;
++
++static void hot_load(void)
++{
++    static char t[1024];
++    int i, n, v = 0, digits = 0, k = 0, x = 0;
++    FILE *f;
++    hot_n = 0;
++    f = fopen(HOT_FILE, "rb");
++    if (!f) return;
++    n = fread(t, 1, sizeof(t) - 1, f);
++    fclose(f);
++    if (n < 0 || n > (int)sizeof(t) - 1) return;
++    t[n] = 0;
++    for (i = 0; i <= n && hot_n < HOT_MAX; i++)
++    {
++        if (t[i] >= '0' && t[i] <= '9') { if (++digits < 6) v = v * 10 + t[i] - '0'; continue; }
++        if (!digits) continue;
++        if (k) { hot_x[hot_n] = x; hot_y[hot_n++] = v; }
++        x = v;
++        k = !k;
++        v = digits = 0;
++    }
++}
++
++// 4 lines from y0 on, byte order of the DNG
++static void hot_mark(unsigned char *raw, int len, int y0, int x0, int x1)
++{
++    int i;
++    for (i = 0; i < hot_n; i++)
++    {
++        unsigned char *r;
++        if (hot_y[i] < y0 || hot_y[i] >= y0 + 4 || hot_x[i] < x0 || hot_x[i] >= x1) continue;
++        r = raw + (hot_y[i] - y0) * len + (hot_x[i] >> 1) * 3;
++        if (hot_x[i] & 1) { r[1] &= 0xF0; r[2] = 0; }
++        else              { r[0] = 0; r[1] &= 15; }
++    }
++}
 +
 +int film_begin()
 +{
-+    int c;
++    int c, gain = 256;
 +    static const int wb[3] = { 409, 256, 459 };         // IXUS 85, daylight (from its colour matrix)
 +
 +    row_next = -1;
 +    last_ms = 0;
++    if (hot_n < 0) hot_load();
 +    if (!film_load(conf.film_index)) { last_ms = -1; return 0; }
 +    // position de R, G1, G2, B dans le carre 2x2 (x + 2*y)
 +    for (c = 0; c < 4; c++)
@@ -1325,18 +1595,28 @@ index 0000000..f626d86
 +    }
 +    if (!fast.tone[0])
 +    {
-+        fast.tone[0] = malloc(FILM_TONE_N * 2 * 4);
++        fast.tone[0] = malloc(FILM_TONE_N * 2 * 6);
 +        if (!fast.tone[0]) return 0;
 +        fast.tone[1] = fast.tone[0] + FILM_TONE_N;
 +        fast.tone[2] = fast.tone[1] + FILM_TONE_N;
-+        fast.shape = fast.tone[2] + FILM_TONE_N;
++        for (c = 0; c < 3; c++) fast.shape[c] = fast.tone[2] + (c + 1) * FILM_TONE_N;
 +        fast_idx = -1;
 +    }
-+    if (fast_idx != prof_idx)
++    if (conf.film_dr > 0)               // the camera has exposed less, by 2 ^ (film_dr / 96)
 +    {
++        if (!lift_buf) lift_buf = malloc(3 * 4096 * 2);
++        if (!lift_buf) return 0;
++        gain = (int)(256 * pow(2, (conf.film_dr > 96 ? 96 : conf.film_dr) / 96.) + .5);
++    }
++    if (fast_idx != prof_idx || fast_gain != gain)
++    {
++        for (c = 0; c < 3; c++) fast.lift[c] = gain > 256 ? lift_buf + c * 4096 : 0;
++        if (gain > 256) film_lift(&fast, gain, prof.black, wb);
 +        film_fast_tone(&fast, &prof, prof.black, wb);
 +        fast_idx = prof_idx;
++        fast_gain = gain;
 +    }
++    film_red_begin(wb, gain);
 +    // the RAW is still untouched here
 +    bloom_on = 0;
 +    if (conf.film_bloom && !bloom_map) bloom_map = malloc(BLOOM_N * 2);
@@ -1346,7 +1626,7 @@ index 0000000..f626d86
 +        if (tmp)
 +        {
 +            film_bloom_map((unsigned char *)get_raw_image_addr(), camera_sensor.raw_rowlen, camera_sensor.raw_rowpix,
-+                           camera_sensor.raw_rows, prof.black, wb, tmp, bloom_map, conf.film_bloom);
++                           camera_sensor.raw_rows, prof.black, wb, tmp, bloom_map, conf.film_bloom, fast.lift, gain);
 +            free(tmp);
 +            bloom_on = 1;
 +        }
@@ -1374,7 +1654,8 @@ index 0000000..f626d86
 +        // IXUS 85: the sensor's masked border is 6 pixels left, 30 right, 12 lines at the top
 +        const int x0 = row_next < 3 ? camera_sensor.raw_rowpix : 8, x1 = camera_sensor.raw_rowpix - 32;
 +        int k;
-+        if (row_next >= 3) film_bad_fill(r, len, x0, x1);
++        if (row_next >= 3) { hot_mark(r, len, 4 * row_next, x0, x1); film_bad_fill(r, len, x0, x1); }
++        if (row_next >= 3 && red.n) red_fix(&red, r, 4 * row_next);     // the DNG has been written already and keeps its red eyes
 +        for (k = 0; k < 4; k++)
 +        {
 +            film_swap(r + k * len, x0 / 2 * 3);
@@ -1467,6 +1748,12 @@ index 0000000..f626d86
 +    return slow_path + (bloom_on || !conf.film_bloom ? 0 : 2);
 +}
 +
++// Pupils corrected in the last shot, * 10000 + time for the search in ms
++int film_red()
++{
++    return red.n * 10000 + red_ms;
++}
++
 +/***************** BEGIN OF AUXILARY PART *********************
 +ATTENTION: DO NOT REMOVE OR CHANGE SIGNATURES IN THIS SECTION
 +**************************************************************/
@@ -1503,7 +1790,8 @@ index 0000000..f626d86
 +    film_begin,
 +    film_rows,
 +    film_find,
-+    film_was_slow
++    film_was_slow,
++    film_red
 +};
 +
 +ModuleInfo _module_info =
@@ -1531,10 +1819,10 @@ index 0000000..f626d86
 +/*************** END OF AUXILARY PART *******************/
 diff --git a/modules/film.h b/modules/film.h
 new file mode 100644
-index 0000000..d4f08b3
+index 0000000..3ecbf5a
 --- /dev/null
 +++ b/modules/film.h
-@@ -0,0 +1,27 @@
+@@ -0,0 +1,28 @@
 +#ifndef FILM_H
 +#define FILM_H
 +
@@ -1543,7 +1831,7 @@ index 0000000..d4f08b3
 +#define FILM_DIR "A/CHDK/FILMS"
 +
 +// Update version if changes are made to the module interface
-+#define FILM_VERSION            {4,0}
++#define FILM_VERSION            {5,0}
 +
 +typedef struct
 +{
@@ -1557,6 +1845,7 @@ index 0000000..d4f08b3
 +    int         (*film_rows)(char *end);    // restores the byte order and applies the film to all RAW rows below this address
 +    int         (*film_find)(const char *name);     // index of a profile by file name, -1 = missing
 +    int         (*film_was_slow)();         // +1 = no memory for the fast calculation, +2 = none for the bloom
++    int         (*film_red)();              // red eyes corrected * 10000 + ms
 +} libfilm_sym;
 +
 +extern libfilm_sym* libfilm;
@@ -1564,10 +1853,10 @@ index 0000000..d4f08b3
 +#endif
 diff --git a/modules/film_core.h b/modules/film_core.h
 new file mode 100644
-index 0000000..fd80b1a
+index 0000000..73c9e88
 --- /dev/null
 +++ b/modules/film_core.h
-@@ -0,0 +1,962 @@
+@@ -0,0 +1,1008 @@
 +/*
 + * film_core.h - simulation de pellicule sur le RAW (CHDK, compacts Canon)
 + *
@@ -1904,7 +2193,8 @@ index 0000000..fd80b1a
 +
 +typedef struct {
 +    unsigned short *tone[3];            /* FILM_TONE_N each : RAW level -> film output for grey, + 4 * black */
-+    unsigned short *shape;              /* FILM_TONE_N : RAW level -> table coordinate (Q8) */
++    unsigned short *shape[3];           /* FILM_TONE_N each : RAW level -> table coordinate (Q8) */
++    unsigned short *lift[3];            /* 4096 each : RAW level -> level after film_lift, 0 = the RAW is exposed normally */
 +    short          *noise;              /* FILM_NOISE_N */
 +    unsigned short  rel[256];           /* strength of the grain compared with the brightness (Q12), see FILM_GRAIN_AMP */
 +    int             fine;               /* 1 = black and white film */
@@ -1974,6 +2264,39 @@ index 0000000..fd80b1a
 +        a2 = (int)((unsigned)y_ * (unsigned)o2 >> 12); } while (0)
 +
 +/* wb : daylight white balance gains of R, G, B (Q8), i.e. what grey looks like in the RAW */
++/* The camera exposes less so that bright areas keep their detail, by the factor gain (Q8, 256..512). Here the middle is
++ * brought back, and what lies above rolls off softly, like the shoulder of a negative film. All colours share one curve,
++ * so a bright grey stays grey. FILM_KNEE : up to there nothing but the factor, 1 = white */
++#define FILM_KNEE   0.18
++#define FILM_LIFT_N 256
++static void film_lift(film_fast *t, int gain, int black, const int *wb)
++{
++    static int q[FILM_LIFT_N + 2];                          /* brightness 0..gain -> 0..1 (Q16) */
++    const double m = gain / 256., p = (m - FILM_KNEE) / (1 - FILM_KNEE);
++    const int top = 4095 - black;
++    int c, i;
++    for (i = 0; i <= FILM_LIFT_N; i++) {
++        double s = m * i / FILM_LIFT_N, u = (s - FILM_KNEE) / (m - FILM_KNEE);
++        if (s > FILM_KNEE) s = u >= 1 ? 1 : 1 - (1 - FILM_KNEE) * pow(1 - u, p);
++        q[i] = (int)(s * 65536 + .5);
++    }
++    q[FILM_LIFT_N + 1] = q[FILM_LIFT_N];
++    for (c = 0; c < 3; c++) for (i = 0; i < 4096; i++) {
++        int v = i - black, w, f;
++        if (v > 0) {
++            w = v * wb[c];                                  /* white = top * 256 */
++            if (w >= top * 256) v = top * 256 / wb[c];
++            else {
++                f = w % top; w /= top;
++                w = q[w] + (q[w + 1] - q[w]) * (f >> 4) / (top >> 4);
++                v = ((w >> 4) * top / wb[c] + 8) >> 4;
++            }
++        } else v = (v * gain - 128) / 256;                  /* noise below black stays symmetrical */
++        v += black;
++        t->lift[c][i] = v < 0 ? 0 : v > 4095 ? 4095 : v;
++    }
++}
++
 +static void film_fast_tone(film_fast *t, const film_profile *p, int black, const int *wb)
 +{
 +    int c, i, k, v[3], o[3];
@@ -1988,10 +2311,18 @@ index 0000000..fd80b1a
 +            } else                              /* noise below black stays symmetrical */
 +                t->tone[c][i + black] = o[c] + 4 * (i + black);
 +        }
-+    for (i = 0; i < 4096; i++) t->shape[i] = film_shape(p->shaper, i > black ? i - black : 0, 2);
-+    for (; i < FILM_TONE_N; i++) {
-+        for (c = 0; c < 3; c++) t->tone[c][i] = t->tone[c][4095];
-+        t->shape[i] = t->shape[4095];
++    for (c = 0; c < 3; c++) {
++        const unsigned short *l = t->lift[c];
++        if (l) {
++            unsigned short *n = t->shape[c];
++            for (i = 0; i < 4096; i++) n[i] = t->tone[c][l[i]];
++            for (i = 0; i < 4096; i++) t->tone[c][i] = n[i];
++        }
++        for (i = 0; i < 4096; i++) {
++            k = l ? l[i] : i;
++            t->shape[c][i] = film_shape(p->shaper, k > black ? k - black : 0, 2);
++        }
++        for (; i < FILM_TONE_N; i++) { t->tone[c][i] = t->tone[c][4095]; t->shape[c][i] = t->shape[c][4095]; }
 +    }
 +    k = 512 + 65536 / wb[0] + 65536 / wb[2];        /* red + 2 * green + blue of a grey area, compared with green (Q8) */
 +    for (i = 0; i < 256; i++) {
@@ -2055,9 +2386,12 @@ index 0000000..fd80b1a
 +
 +/* raw : byte order of the camera. tmp : 2 * BLOOM_N shorts. out : BLOOM_N, RAW levels * 16 */
 +static void film_bloom_map(const unsigned char *raw, int len, int rowpix, int rows, int black,
-+                           const int *wb, unsigned short *tmp, unsigned short *out, int strength)
++                           const int *wb, unsigned short *tmp, unsigned short *out, int strength,
++                           unsigned short *const *lift, int gain)
 +{
-+    /* 1 = normal, 2 = strong. The glow has the colour of the light itself, no tint */
++    /* 1 = normal, 2 = strong. The glow has the colour of the light itself, no tint.
++     * lift, gain : see film_lift. The map is made from the brightened picture, but added to the RAW as it is */
++#define BLOOM_LIFT(c, v)    (gain > 256 ? lift[c][v] : (v))
 +    const int gk = strength > 1 ? 2 * BLOOM_K : BLOOM_K * 6 / 11, veil = strength > 1 ? BLOOM_VEIL * 2 / 3 : BLOOM_VEIL * 3 / 2;
 +    const int N = BLOOM_N, top = 4095 - black;
 +    unsigned short *hi = tmp, *all = tmp + N;
@@ -2069,8 +2403,8 @@ index 0000000..fd80b1a
 +    for (y = 32; y < rows - 8; y += 64) {
 +        const unsigned short *s = (const unsigned short *)raw + y * len + 3 * 4;
 +        for (x = 16; x < rowpix - 40; x += 32, s += 24) {
-+            int r = (s[0] >> 4) - black, g = (((s[0] & 15) << 8) | (s[1] >> 8)) - black;
-+            int b = (((s[len] & 15) << 8) | (s[len + 1] >> 8)) - black;
++            int r = s[0] >> 4, g = ((s[0] & 15) << 8) | (s[1] >> 8), b = ((s[len] & 15) << 8) | (s[len + 1] >> 8);
++            r = BLOOM_LIFT(0, r) - black; g = BLOOM_LIFT(1, g) - black; b = BLOOM_LIFT(2, b) - black;
 +            if (g > 3000 || r > 3000 || b > 3000) continue;
 +            sum[0] += r; sum[1] += g; sum[2] += b;
 +        }
@@ -2097,7 +2431,7 @@ index 0000000..fd80b1a
 +            h0 = u[0]; h1 = u[1]; h2 = u[2];
 +            v[2] = film_min(((h0 & 15) << 8) | (h1 >> 8), h2 & 4095);
 +            for (c = 0; c < 3; c++) {
-+                v[c] = film_min(v[c] - black, cap[c]);
++                v[c] = film_min(BLOOM_LIFT(c, v[c]) - black, cap[c]);
 +                q[c + 3 * BLOOM_W] += v[c];
 +            }
 +            e = ((v[0] + 2 * v[1] + v[2]) >> 2) - bright;                   /* bright as a whole, keeping its colour */
@@ -2132,6 +2466,7 @@ index 0000000..fd80b1a
 +        for (c = 0; c < 3; c++) {
 +            int g = (int)((unsigned)(v[c] * 256) / (unsigned)m);                /* Q8 */
 +            g = ((g * bright * gk) >> 11) + all[i + c] / veil;       /* RAW levels * 16 */
++            if (gain > 256) g = g * 256 / gain;
 +            out[i + c] = film_clip(g, 1, BLOOM_MAX * 16)     /* never 0 : film_bloom_line rounds down */;
 +        }
 +    }
@@ -2242,7 +2577,7 @@ index 0000000..fd80b1a
 +            b[k] = z = FILM_POS(z); mb += z;
 +        }
 +        mr >>= 2; mg >>= 2; mb >>= 2;
-+        film_tetra(p, film_shape(p->shaper, mr, 2), film_shape(p->shaper, mg, 2), film_shape(p->shaper, mb, 2), o);
++        film_tetra(p, t->shape[0][mr + black], t->shape[1][mg + black], t->shape[2][mb + black], o);
 +        d0 = o[0] - t0[mr] + 2; d1 = o[1] - t1[mg] + 2; d2 = o[2] - t2[mb] + 2;
 +        if (grain) FILM_GRAIN_AMP(o[0], o[1], o[2], gm);
 +        for (k = 0; k < 4; k++) {
@@ -2311,9 +2646,9 @@ index 0000000..fd80b1a
 +            }
 +            mr = (mr >> 3) & ~1; mg = (mg >> 4) & ~1; mb = (mb >> 3) & ~1;
 +            {
-+                const unsigned short *sh = t->shape;
++                const unsigned short *s0 = t->shape[0], *s1 = t->shape[1], *s2 = t->shape[2];
 +                mr += bloom[0]; mg += bloom[1]; mb += bloom[2];
-+                int cr = FILM_AT(sh, mr), cg = FILM_AT(sh, mg), cb = FILM_AT(sh, mb);
++                int cr = FILM_AT(s0, mr), cg = FILM_AT(s1, mg), cb = FILM_AT(s2, mb);
 +                int ir = cr >> 8, ig = cg >> 8, ib = cb >> 8, a, b, w0, w1, w2, w3;
 +                const char *b0, *b1, *b2, *b3;
 +                cr &= 255; cg &= 255; cb &= 255;
@@ -2425,9 +2760,9 @@ index 0000000..fd80b1a
 +            }
 +            mr = (mr >> 2) & ~1; mg = (mg >> 3) & ~1; mb = (mb >> 2) & ~1;
 +            {
-+                const unsigned short *sh = t->shape;
++                const unsigned short *s0 = t->shape[0], *s1 = t->shape[1], *s2 = t->shape[2];
 +                mr += bloom[0]; mg += bloom[1]; mb += bloom[2];
-+                int cr = FILM_AT(sh, mr), cg = FILM_AT(sh, mg), cb = FILM_AT(sh, mb);
++                int cr = FILM_AT(s0, mr), cg = FILM_AT(s1, mg), cb = FILM_AT(s2, mb);
 +                int ir = cr >> 8, ig = cg >> 8, ib = cb >> 8, a, b, w0, w1, w2, w3;
 +                const char *b0, *b1, *b2, *b3;
 +                cr &= 255; cg &= 255; cb &= 255;
@@ -2530,6 +2865,277 @@ index 0000000..fd80b1a
 +}
 +
 +#endif
+diff --git a/modules/film_redeye.h b/modules/film_redeye.h
+new file mode 100644
+index 0000000..aebd26e
+--- /dev/null
++++ b/modules/film_redeye.h
+@@ -0,0 +1,265 @@
++/* Red-eye removal in the RAW, before the film. Canon does it after the film, in the finished picture, and only for
++ * faces it has found there : small, tilted or half turned ones stay red.
++ * A pupil is a small round spot, much redder than everything around it, with skin further out.
++ * All coordinates are squares of 2x2 pixels.
++ */
++#ifndef FILM_REDEYE_H
++#define FILM_REDEYE_H
++
++#ifndef RED_WEIGHTS
++#define RED_WEIGHTS { 89, -43, 152, -195, -89, 225, -2265 }
++#define RED_OFFSET  (-27423)
++#endif
++#define RED_MAX     26                  /* largest pupil */
++#define RED_WIN     (2 * RED_MAX + 3)
++#define RED_LIST    48
++#define RED_CELL    4                   /* spots looked at already are remembered in squares of this size */
++
++typedef struct { short x, y, w, h, score, skin; } red_spot;     /* x, y : centre * 2; score * 64; skin : its green */
++
++typedef struct {
++    const unsigned char *raw;
++    int len, w, h, black, wbr, wbb;
++    int gain;                           /* Q8 : the RAW is darker than normal by this factor, 256 = it is not */
++    unsigned char *seen;                /* w / RED_CELL * h / RED_CELL bits */
++    int n;
++    red_spot spot[RED_LIST];
++} red_state;
++
++#define RED_SEEN_SIZE(w, h)     ((((w) / RED_CELL + 8) / 8) * ((h) / RED_CELL + 1))
++
++/* The search reads the RAW as the camera has it, with the bytes of each halfword swapped (RED_SWAP 0 : as in a DNG) */
++#ifndef RED_SWAP
++#define RED_SWAP    1
++#endif
++#define RED_B(p)        (*(const unsigned char *)((unsigned long)(p) ^ RED_SWAP))
++#define RED_P0(p)       (RED_B(p) << 4 | RED_B((p) + 1) >> 4)
++#define RED_P1(p)       ((RED_B((p) + 1) & 15) << 8 | RED_B((p) + 2))
++
++/* colour as in daylight, black = 0 */
++static void red_get(const red_state *s, int x, int y, int *c)
++{
++    const unsigned char *p = s->raw + 2 * y * s->len + 3 * x, *q = p + s->len;
++    int r = RED_P0(p), g = RED_P1(p), h = RED_P0(q), b = RED_P1(q);
++#ifdef RED_COUNT
++    red_count++;
++#endif
++    if (!r || !g || !h || !b) {         /* defect pixel : the neighbour */
++        p += 3; q += 3;
++        r = RED_P0(p); g = RED_P1(p); h = RED_P0(q); b = RED_P1(q);
++    }
++    r -= s->black; g = ((g + h) >> 1) - s->black; b -= s->black;
++    if (s->gain > 256) {                /* as bright as a normal RAW, which ends at 4095 */
++        const int top = 4095 - s->black;
++        r = r * s->gain >> 8; if (r > top) r = top;
++        g = g * s->gain >> 8; if (g > top) g = top;
++        b = b * s->gain >> 8; if (b > top) b = top;
++    }
++    c[0] = r > 0 ? r * s->wbr >> 8 : 0; c[1] = g > 0 ? g : 0; c[2] = b > 0 ? b * s->wbb >> 8 : 0;
++}
++
++static int red_is(const red_state *s, int x, int y)
++{
++    int c[3];
++    red_get(s, x, y, c);
++    return 4 * c[0] > 7 * c[1] && 5 * c[0] > 8 * c[2] && c[0] - c[1] > 60;
++}
++
++static int red_seen(const red_state *s, int x, int y)
++{
++    x /= RED_CELL;
++    return s->seen[y / RED_CELL * ((s->w / RED_CELL + 8) / 8) + (x >> 3)] >> (x & 7) & 1;
++}
++
++/* x and y in 1/16 of a circle of radius 16, 12 directions */
++static const signed char red_dir[12][2] = { {16,0},{14,8},{8,14},{0,16},{-8,14},{-14,8},{-16,0},{-14,-8},{-8,-14},{0,-16},{8,-14},{14,-8} };
++
++static void red_mean9(const red_state *s, int x, int y, int *m)
++{
++    int i, j, c[3];
++    m[0] = m[1] = m[2] = 0;
++    for (j = -1; j <= 1; j++) for (i = -1; i <= 1; i++) { red_get(s, x + i, y + j, c); m[0] += c[0]; m[1] += c[1]; m[2] += c[2]; }
++}
++
++static int red_isqrt(int v) { int r = 0; while ((r + 1) * (r + 1) <= v) r++; return r; }
++
++#ifdef RED_FEATURES
++static void red_features(const red_state *s, const red_spot *p, const int *f);
++#endif
++
++/* everything red connected with x, y. Afterwards 1 = looks like a pupil */
++static int red_look(red_state *s, int x, int y, red_spot *o)
++{
++    static unsigned char mask[RED_WIN * (RED_MAX + 3)];
++    static short stack[RED_WIN * (RED_MAX + 3)];
++    const int ox = x - RED_MAX - 1, oy = y - 2;
++    int sp = 0, A = 0, x0 = x, x1 = x, y0 = y, y1 = y, i, j, big = 0, w, h, cx, cy, R;
++    int sr = 0, sg = 0, c[3], t[12], g[12], rg, con, d6, skin, redf, n, W, st, skg, f[7];
++
++    memset(mask, 0, sizeof(mask));
++    mask[(y - oy) * RED_WIN + x - ox] = 1;
++    stack[sp++] = (y - oy) * RED_WIN + x - ox;
++    while (sp) {
++        int v = stack[--sp], px = v % RED_WIN, py = v / RED_WIN;
++        int ax = px + ox, ay = py + oy, cell;
++        A++;
++        red_get(s, ax, ay, c); sr += c[0]; sg += c[1];
++        if (ax < x0) x0 = ax;
++        if (ax > x1) x1 = ax;
++        if (ay < y0) y0 = ay;
++        if (ay > y1) y1 = ay;
++        cell = ay / RED_CELL * ((s->w / RED_CELL + 8) / 8);
++        s->seen[cell + (ax / RED_CELL >> 3)] |= 1 << (ax / RED_CELL & 7);
++        if (px == 0 || py == 0 || px == RED_WIN - 1 || py == RED_MAX + 2) { big = 1; continue; }
++        if (x1 - x0 >= RED_MAX || y1 - y0 >= RED_MAX) big = 1;
++        if (big) continue;              /* only empties the stack, which marks what is on it */
++        for (j = -1; j <= 1; j++) for (i = -1; i <= 1; i++) {
++            int u = v + j * RED_WIN + i;
++            if (mask[u]) continue;
++            mask[u] = 1;
++            if (red_is(s, ax + i, ay + j)) stack[sp++] = u;
++        }
++    }
++    w = x1 - x0 + 1; h = y1 - y0 + 1;
++    if (big || A < 4 || w < 2 || h < 2 || 2 * A <= w * h || 5 * w <= 2 * h || 5 * h <= 2 * w) return 0;
++    cx = (x0 + x1 + 1) >> 1; cy = (y0 + y1 + 1) >> 1;
++    R = w > h ? w : h;                  /* diameter */
++    W = (5 * R >> 1) + 4;
++    if (cx - W < 4 || cy - W < 6 || cx + W >= s->w - 16 || cy + W >= s->h - 1) return 0;
++
++    /* close around it */
++    rg = sr * 256 / (sg + 1);
++    for (i = 0; i < 12; i++) {
++        int m[3], d = 8 * R + 32, k, v;
++        red_mean9(s, cx + ((red_dir[i][0] * d + 128) >> 8), cy + ((red_dir[i][1] * d + 128) >> 8), m);
++        v = m[0] * 256 / (m[1] + 72);
++        for (k = i; k > 0 && t[k - 1] > v; k--) t[k] = t[k - 1];
++        t[k] = v;
++        v = m[1] / 9;
++        for (k = i; k > 0 && g[k - 1] > v; k--) g[k] = g[k - 1];
++        g[k] = v;
++    }
++    con = rg * 256 / (t[10] + 1);
++    if (con < 340 || t[11] > 400) return 0;
++
++    /* further out */
++    st = 1 + W / 12; n = skin = redf = skg = 0;
++    for (j = -W; j <= W; j += st) for (i = -W; i <= W; i += st) {
++        int d = i * i + j * j;
++        if (d > W * W || d <= (R + 2) * (R + 2)) continue;
++        red_get(s, cx + i, cy + j, c);
++        n++;
++        if (4 * c[0] > 7 * c[1] && 5 * c[0] > 8 * c[2] && c[0] - c[1] > 60) redf++;
++        else if (c[1] > 40 && c[0] > c[1] && 4 * c[0] < 7 * c[1] && 20 * c[1] > 19 * c[2]) { skin++; skg += c[1]; }
++    }
++    if (2 * skin < n || 16 * redf > n) return 0;
++    skg /= skin;
++    if (skg < 80 || sr < A * skg) return 0;
++    d6 = g[6] * 256 / skg;
++    skin = skin * 256 / n; redf = redf * 256 / n;
++    f[0] = red_isqrt(A * 256); f[1] = con; f[2] = rg; f[3] = t[11]; f[4] = d6; f[5] = skin; f[6] = redf;
++    if (f[0] > 80) f[0] = 80;
++    if (f[1] > 563) f[1] = 563;
++    if (f[2] > 666) f[2] = 666;
++    if (f[4] > 333) f[4] = 333;
++    if (f[6] > 8) f[6] = 8;
++    o->x = x0 + x1 + 1; o->y = y0 + y1 + 1; o->w = w; o->h = h; o->skin = skg;
++#ifdef RED_FEATURES
++    red_features(s, o, f);
++#endif
++    {
++        static const short k[7] = RED_WEIGHTS;          /* fitted to about 90 real pupils and 330 other red things */
++        int v = RED_OFFSET;
++        for (i = 0; i < 7; i++) v += k[i] * f[i];
++        v >>= 6;
++        o->score = v > 2000 ? 2000 : v < -2000 ? -2000 : v;
++    }
++    return o->score > -128;
++}
++
++/* x0 .. y1 : where to look. Returns the number of pupils */
++static int red_find(red_state *s, int (*stop)(void))
++{
++    int x, y, i, j;
++    memset(s->seen, 0, RED_SEEN_SIZE(s->w, s->h));
++    s->n = 0;
++    for (y = 8; y < s->h - RED_MAX - 4; y += 2) {
++        const unsigned char *p = s->raw + 2 * y * s->len + 3 * (RED_MAX + 6);
++        const int k = s->wbr * 2, b = s->black, low = 50 * 256 / s->gain;
++        if (stop && (y & 31) == 0 && stop()) break;
++        for (x = RED_MAX + 6; x < s->w - RED_MAX - 18; x++, p += 3) {
++            int r = RED_P0(p) - b, g = RED_P1(p) - b;
++            red_spot o;
++            if (r * k <= g * 768 || r < low) continue;       /* 1.5 times */
++            if (red_seen(s, x, y) || !red_is(s, x, y)) continue;
++            if (red_look(s, x, y, &o) && s->n < RED_LIST) s->spot[s->n++] = o;
++        }
++    }
++    /* a doubtful one counts if there is a second eye at the right distance */
++    for (i = 0; i < s->n; i++) {
++        red_spot *a = &s->spot[i];
++        if (a->score >= 0) continue;
++        for (j = 0; j < s->n; j++) {
++            red_spot *e = &s->spot[j];
++            int d = a->w > a->h ? a->w : a->h, f = e->w > e->h ? e->w : e->h, u = (a->x - e->x) / 2, v = (a->y - e->y) / 2;
++            if (e->score < 0 || d > 2 * f || f > 2 * d) continue;
++            d = (d + f) / 2; u = u * u + v * v;
++            if (u >= 16 * d * d && u <= 400 * d * d) break;
++        }
++        a->skin = j < s->n ? a->skin : 0;
++    }
++    for (i = j = 0; i < s->n; i++) if (s->spot[i].skin) s->spot[j++] = s->spot[i];
++    return s->n = j;
++}
++
++static void red_put(unsigned char *p, int hi, int lo)
++{
++    p[0] = hi >> 4; p[1] = (hi & 15) << 4 | lo >> 8; p[2] = lo;
++}
++
++/* the pupils in the 4 pixel lines from y on (byte order of the DNG) : grey and dark, the reflection of the flash stays */
++static void red_fix(const red_state *s, unsigned char *line, int y)
++{
++    int i, k, x;
++    for (i = 0; i < s->n; i++) {
++        const red_spot *o = &s->spot[i];
++        const int a = o->w + 2, b = o->h + 2;               /* axes * 2, a little more than the spot */
++        if (2 * (y / 2) + 4 < o->y - b || y > o->y + b) continue;
++        for (k = 0; k < 2; k++) {
++            const int dy = 2 * (y / 2 + k) + 1 - o->y;
++            unsigned char *p = line + 2 * k * s->len, *q = p + s->len;
++            for (x = (o->x - b - a) / 2; x <= (o->x + a + b) / 2; x++) {
++                const int dx = 2 * x + 1 - o->x;
++                int e = 256 * dx * dx / (a * a) + 256 * dy * dy / (b * b), m, n, c[4], j, f;
++                unsigned char *u = p + 3 * x, *v = q + 3 * x;
++                if (e >= 256) continue;
++                m = e < 96 ? 256 : (256 - e) * 8 / 5;       /* soft edge */
++                c[0] = u[0] << 4 | u[1] >> 4; c[1] = (u[1] & 15) << 8 | u[2]; c[2] = v[0] << 4 | v[1] >> 4; c[3] = (v[1] & 15) << 8 | v[2];
++                if (!c[0] || !c[1] || !c[2] || !c[3]) continue;         /* defect, stays marked */
++                for (j = 0; j < 4; j++) c[j] -= s->black;
++                n = (c[1] + c[2]) >> 1;
++                f = c[3] * s->wbb * 9 >> 11;
++                if (f < n) n = f;
++                if (n < 0) n = 0;
++                f = n * s->gain / o->skin;                      /* bright as skin : reflection */
++                f = f < 200 ? 136 : f > 420 ? 256 : 136 + (f - 200) * 120 / 220;
++                n = n * f >> 8;
++                {                       /* what is not red, the iris for example, changes less */
++                    int d = (c[0] * s->wbr >> 8) * 16 - 20 * ((c[1] + c[2]) >> 1);
++                    int g8 = ((c[1] + c[2]) >> 1) + 1;
++                    d = d <= 0 ? 0 : d > 8 * g8 ? 256 : 32 * d / g8;
++                    if (e < 64 && d < 160) d = 160;
++                    m = m * d >> 8;
++                }
++                {
++                    int t[4];
++                    t[0] = n * 256 / s->wbr; t[1] = t[2] = n; t[3] = n * 256 / s->wbb;
++                    for (j = 0; j < 4; j++) if (t[j] < c[j]) c[j] += (t[j] - c[j]) * m >> 8;
++                    for (j = 0; j < 4; j++) { c[j] += s->black; if (c[j] < 1) c[j] = 1; }
++                }
++                red_put(u, c[0], c[1]); red_put(v, c[2], c[3]);
++            }
++        }
++    }
++}
++#endif
 diff --git a/modules/games/gui_sokoban.c b/modules/games/gui_sokoban.c
 index f928bdc..4c4e89a 100644
 --- a/modules/games/gui_sokoban.c
@@ -2591,8 +3197,37 @@ index 6f21fb3..ff7801f 100644
              break;
          case UEDIT_REMOVE:
              del_usermenu();
+diff --git a/platform/generic/filewrite.c b/platform/generic/filewrite.c
+index 45a9399..c0a09b0 100644
+--- a/platform/generic/filewrite.c
++++ b/platform/generic/filewrite.c
+@@ -157,6 +157,11 @@ void filewrite_main_hook(fwt_data_struct *fwt_data)
+ #endif // CAM_FILEWRITETASK_SEEKS
+ #endif // CAM_FILEWRITETASK_MULTIPASS
+ 
++#ifdef FILMCAM_EXIF
++    extern int filmcam_file(const char *name, unsigned char *p, unsigned len);
++    filmcam_file(fwt_data->name, (unsigned char*)fwt_data->pdc[0].address, fwt_data->pdc[0].length);
++#endif
++
+     file_chunks = &(fwt_data->pdc[0]);
+ #ifdef CAM_HAS_CANON_RAW
+     // for raw enabled cameras, get format from extension
+diff --git a/platform/ixus85_sd770/platform_camera.h b/platform/ixus85_sd770/platform_camera.h
+index 9192845..387ac40 100644
+--- a/platform/ixus85_sd770/platform_camera.h
++++ b/platform/ixus85_sd770/platform_camera.h
+@@ -68,6 +68,8 @@
+     #define CAM_SD_OVER_IN_AFL              1
+     #define CAM_SD_OVER_IN_MF               1
+ 
++    #define FILMCAM_DR_HOOK                 1   // films : exposed less, see filmcam_shot_begin_dr
++
+     #define CAM_IS_VID_REC_WORKS            1   // is_video_recording() function works    
+ 
+ //--------------------------------------------------
 diff --git a/platform/ixus85_sd770/sub/100a/capt_seq.c b/platform/ixus85_sd770/sub/100a/capt_seq.c
-index d1a7b4d..ccfb317 100644
+index d1a7b4d..04c66c3 100644
 --- a/platform/ixus85_sd770/sub/100a/capt_seq.c
 +++ b/platform/ixus85_sd770/sub/100a/capt_seq.c
 @@ -154,6 +154,7 @@ void __attribute__((naked,noinline)) capt_seq_task() // OK
@@ -2607,7 +3242,19 @@ index d1a7b4d..ccfb317 100644
  		"MOVNE   R1, #1\n"
  		"BNE     sub_FF85C50C\n" // LOCATION: SsShootCtrl.c:0
  		"BL      sub_FF95CD34\n"
-+		"BL      filmcam_shot_begin\n" // + FilmCam
++		"BL      filmcam_shot_begin_dr\n" // + FilmCam
  		"BL      sub_FF86CF6C\n" // LOCATION: PropertyCase.c:0
  		"STR     R0, [R4,#0x14]\n"
  		"MOV     R0, R4\n"
+diff --git a/platform/ixus85_sd770/sub/100a/filewrite.c b/platform/ixus85_sd770/sub/100a/filewrite.c
+index c30de09..baf3693 100644
+--- a/platform/ixus85_sd770/sub/100a/filewrite.c
++++ b/platform/ixus85_sd770/sub/100a/filewrite.c
+@@ -24,6 +24,7 @@ typedef struct
+     char name[32];
+ } fwt_data_struct;
+ 
++#define FILMCAM_EXIF 1  // film settings into the EXIF data, core/filmcam_exif.h
+ #include "../../../generic/filewrite.c"
+ 
+ /*************************************************************/
